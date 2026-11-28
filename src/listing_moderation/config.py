@@ -1,7 +1,9 @@
 from pathlib import Path
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+MAX_LISTING_TTL_SECONDS = 10 * 365 * 24 * 60 * 60  # 10 years
 
 
 class Settings(BaseSettings):
@@ -34,7 +36,23 @@ class Settings(BaseSettings):
     worker_error_backoff_ms: int = Field(default=1000, ge=50, le=60000)
     worker_max_error_backoff_ms: int = Field(default=30000, ge=100, le=300000)
     worker_shutdown_timeout_seconds: float = Field(default=15.0, ge=0.5, le=120.0)
+    # Optional dynamic listing TTL in whole seconds (A12). Unset or empty disables expiry;
+    # changes take effect on coordinated worker restart and apply to every published listing.
+    listing_ttl_seconds: int | None = Field(default=None, ge=1, le=MAX_LISTING_TTL_SECONDS)
     log_level: str = Field(default="INFO")
+
+    @field_validator("listing_ttl_seconds", mode="before")
+    @classmethod
+    def _validate_listing_ttl_seconds(cls, value: object) -> object:
+        if value is None or value == "":
+            return None
+        if isinstance(value, (bool, float)):
+            raise ValueError("listing_ttl_seconds must be a whole integer number of seconds.")
+        if isinstance(value, str):
+            if not value.isdigit() and not (value.startswith(("+", "-")) and value[1:].isdigit()):
+                raise ValueError("listing_ttl_seconds must be a whole integer number of seconds.")
+            return int(value)
+        return value
 
     @model_validator(mode="after")
     def _validate_worker_bounds(self) -> "Settings":

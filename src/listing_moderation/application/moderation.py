@@ -17,6 +17,7 @@ from listing_moderation.application.ports import (
     AutomatedModerationTransaction,
     AutomatedModerationUnitOfWork,
     ClaimedAutoApprovedListing,
+    ClaimedExpirableListing,
     ClaimedPendingListing,
     HumanModerationUnitOfWork,
 )
@@ -75,7 +76,7 @@ class ModerationPassStatus(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class ModerationPassResult:
-    """Structured result of attempting to moderate one eligible pending listing."""
+    """Structured result of one worker pass over a pending (or, for expiry, published) listing."""
 
     status: ModerationPassStatus
     listing_id: UUID | None = None
@@ -266,6 +267,80 @@ class AutomatedModerationService:
             claim_fn=lambda tx: tx.claim_next_auto_approved_listing(),
             empty_status=PublicationPassStatus.IDLE,
         )
+
+    def expire_next_published(self, *, ttl_seconds: int) -> ModerationPassResult:
+        """Expire at most one published listing past its TTL in a READ COMMITTED transaction.
+
+        Expiry is a lifecycle transition: it never re-runs R1-R5 and never touches decision
+        fields. Lock order matches approvals (target listing, then seller NOWAIT) so a listing
+        stays an active R3 duplicate until this transaction commits. Seller contention and
+        confirmed item-specific failures (ModerationFactError) roll back and defer only this
+        row; systemic database failures and unexpected exceptions propagate for slot backoff.
+        """
+        claimed: ClaimedExpirableListing | None = None
+        try:
+            with self._uow.transaction() as tx:
+                claimed = tx.claim_next_expirable_listing(ttl_seconds=ttl_seconds)
+                if claimed is None:
+                    return ModerationPassResult(status=ModerationPassStatus.IDLE)
+                tx.lock_seller(claimed.seller_id)
+                expired_at = tx.persist_expiry(
+                    listing_id=claimed.listing_id,
+                    expected_retry_generation=claimed.retry_generation,
+                    ttl_seconds=ttl_seconds,
+                )
+        except (DatabaseUnavailableError, DatabaseInternalError):
+            raise
+        except SellerLockContentionError:
+            if claimed is None:
+                raise
+            return self._defer_expiry(
+                claimed,
+                self._contention_defer_ms(),
+                ttl_seconds,
+                ModerationPassStatus.DEFERRED_CONTENTION,
+            )
+        except ModerationFactError as exc:
+            if claimed is None:
+                raise
+            logger.warning(
+                "Listing expiry failed due to missing or invalid facts; deferring listing: "
+                "listing_id=%s error_type=%s",
+                claimed.listing_id,
+                type(exc).__name__,
+            )
+            return self._defer_expiry(
+                claimed,
+                self._failure_defer_ms,
+                ttl_seconds,
+                ModerationPassStatus.DEFERRED_FAILURE,
+            )
+
+        return ModerationPassResult(
+            status=(
+                ModerationPassStatus.STALE_WRITE
+                if expired_at is None
+                else ModerationPassStatus.PROCESSED
+            ),
+            listing_id=claimed.listing_id,
+            listing_status=None if expired_at is None else ListingStatus.EXPIRED,
+        )
+
+    def _defer_expiry(
+        self,
+        claimed: ClaimedExpirableListing,
+        defer_ms: int,
+        ttl_seconds: int,
+        status: ModerationPassStatus,
+    ) -> ModerationPassResult:
+        """Apply the guarded post-rollback deferral to a TTL-eligible published listing."""
+        self._uow.defer_published_listing(
+            listing_id=claimed.listing_id,
+            expected_retry_generation=claimed.retry_generation,
+            defer_ms=defer_ms,
+            ttl_seconds=ttl_seconds,
+        )
+        return ModerationPassResult(status=status, listing_id=claimed.listing_id, defer_ms=defer_ms)
 
     def _execute_publication(
         self,

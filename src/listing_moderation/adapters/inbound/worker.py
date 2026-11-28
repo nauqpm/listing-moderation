@@ -17,6 +17,7 @@ from listing_moderation.adapters.outbound.postgres.moderation import (
 from listing_moderation.application.errors import DatabaseInternalError, DatabaseUnavailableError
 from listing_moderation.application.moderation import (
     AutomatedModerationService,
+    ModerationPassResult,
     ModerationPassStatus,
     PublicationPassStatus,
 )
@@ -58,16 +59,20 @@ class ModerationWorkerPool:
         poll_interval_ms: int = 200,
         error_backoff_ms: int = 1000,
         max_error_backoff_ms: int = 30000,
+        listing_ttl_seconds: int | None = None,
     ) -> None:
         if concurrency < 1:
             raise ValueError("concurrency must be >= 1.")
         if poll_interval_ms <= 0:
             raise ValueError("poll_interval_ms must be > 0.")
+        if listing_ttl_seconds is not None and listing_ttl_seconds <= 0:
+            raise ValueError("listing_ttl_seconds must be positive when enabled.")
         self._service = service
         self._concurrency = concurrency
         self._poll_interval_seconds = poll_interval_ms / 1000.0
         self._error_backoff_ms = error_backoff_ms
         self._max_error_backoff_ms = max_error_backoff_ms
+        self._listing_ttl_seconds = listing_ttl_seconds
         self._stop_event = threading.Event()
         self._threads: list[threading.Thread] = []
 
@@ -134,6 +139,8 @@ class ModerationWorkerPool:
                 if self._stop_event.is_set():
                     break
                 result = self._service.process_next_pending()
+                self._log_pending(slot_id, result)
+                expiry_idle = self._run_expiry_pass(slot_id)
             except (DatabaseUnavailableError, DatabaseInternalError) as exc:
                 consecutive_errors += 1
                 backoff = compute_backoff_seconds(
@@ -166,35 +173,61 @@ class ModerationWorkerPool:
                 continue
 
             consecutive_errors = 0
-            if result.status is ModerationPassStatus.PROCESSED:
-                logger.info(
-                    "Worker slot %d moderated listing_id=%s status=%s outcome=%s",
-                    slot_id,
-                    result.listing_id,
-                    result.listing_status.value if result.listing_status else None,
-                    result.outcome.value if result.outcome else None,
-                )
-            elif result.status is ModerationPassStatus.DEFERRED_CONTENTION:
-                logger.debug(
-                    "Worker slot %d deferred listing_id=%s on seller lock contention (%sms)",
-                    slot_id,
-                    result.listing_id,
-                    result.defer_ms,
-                )
-            elif result.status is ModerationPassStatus.DEFERRED_FAILURE:
-                logger.warning(
-                    "Worker slot %d deferred listing_id=%s after processing failure (%sms)",
-                    slot_id,
-                    result.listing_id,
-                    result.defer_ms,
-                )
-
             if (
                 recovery.status is PublicationPassStatus.IDLE
                 and result.status is ModerationPassStatus.IDLE
+                and expiry_idle
             ):
                 self._stop_event.wait(self._poll_interval_seconds)
         logger.info("Worker slot %d stopped", slot_id)
+
+    def _run_expiry_pass(self, slot_id: int) -> bool:
+        """Expire at most one published listing when TTL is enabled; return True when idle."""
+        if self._listing_ttl_seconds is None or self._stop_event.is_set():
+            return True
+        expiry = self._service.expire_next_published(ttl_seconds=self._listing_ttl_seconds)
+        if expiry.status is ModerationPassStatus.PROCESSED:
+            logger.info("Worker slot %d expired listing_id=%s", slot_id, expiry.listing_id)
+        elif expiry.status is ModerationPassStatus.DEFERRED_CONTENTION:
+            logger.debug(
+                "Worker slot %d deferred published listing_id=%s on seller lock contention (%sms)",
+                slot_id,
+                expiry.listing_id,
+                expiry.defer_ms,
+            )
+        elif expiry.status is ModerationPassStatus.DEFERRED_FAILURE:
+            logger.warning(
+                "Worker slot %d deferred published listing_id=%s after expiry failure (%sms)",
+                slot_id,
+                expiry.listing_id,
+                expiry.defer_ms,
+            )
+        return expiry.status is ModerationPassStatus.IDLE
+
+    @staticmethod
+    def _log_pending(slot_id: int, result: ModerationPassResult) -> None:
+        if result.status is ModerationPassStatus.PROCESSED:
+            logger.info(
+                "Worker slot %d moderated listing_id=%s status=%s outcome=%s",
+                slot_id,
+                result.listing_id,
+                result.listing_status.value if result.listing_status else None,
+                result.outcome.value if result.outcome else None,
+            )
+        elif result.status is ModerationPassStatus.DEFERRED_CONTENTION:
+            logger.debug(
+                "Worker slot %d deferred listing_id=%s on seller lock contention (%sms)",
+                slot_id,
+                result.listing_id,
+                result.defer_ms,
+            )
+        elif result.status is ModerationPassStatus.DEFERRED_FAILURE:
+            logger.warning(
+                "Worker slot %d deferred listing_id=%s after processing failure (%sms)",
+                slot_id,
+                result.listing_id,
+                result.defer_ms,
+            )
 
 
 def build_worker_pool(settings: Settings) -> tuple[ModerationWorkerPool, Engine]:
@@ -214,6 +247,7 @@ def build_worker_pool(settings: Settings) -> tuple[ModerationWorkerPool, Engine]
         poll_interval_ms=settings.worker_poll_interval_ms,
         error_backoff_ms=settings.worker_error_backoff_ms,
         max_error_backoff_ms=settings.worker_max_error_backoff_ms,
+        listing_ttl_seconds=settings.listing_ttl_seconds,
     )
     return pool, engine
 
@@ -236,9 +270,11 @@ def run_worker(settings: Settings | None = None) -> int:
 
     try:
         logger.info(
-            "Starting moderation worker pool: concurrency=%d poll_interval_ms=%d",
+            "Starting moderation worker pool: concurrency=%d poll_interval_ms=%d "
+            "listing_ttl_seconds=%s",
             resolved.worker_concurrency,
             resolved.worker_poll_interval_ms,
+            resolved.listing_ttl_seconds if resolved.listing_ttl_seconds else "disabled",
         )
         pool.start()
         while not pool.stop_event.wait(timeout=0.5):

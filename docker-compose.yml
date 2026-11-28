@@ -65,6 +65,8 @@ services:
       - listing_moderation.adapters.inbound.worker
     environment:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-moderation}:${POSTGRES_PASSWORD:-moderation}@postgres:5432/${POSTGRES_DB:-moderation}
+      # Optional listing TTL in seconds; empty/unset disables expiry. Restart the worker to apply.
+      LISTING_TTL_SECONDS: ${LISTING_TTL_SECONDS:-}
     stop_grace_period: 20s
     depends_on:
       postgres:

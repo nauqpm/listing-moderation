@@ -156,6 +156,15 @@ class PersistedPublication:
     published_at: datetime
 
 
+@dataclass(frozen=True, slots=True)
+class ClaimedExpirableListing:
+    """Minimal published listing snapshot claimed for TTL expiry."""
+
+    listing_id: UUID
+    seller_id: str
+    retry_generation: int
+
+
 class AutomatedModerationTransaction(Protocol):
     """Database operations executed within a single READ COMMITTED worker transaction."""
 
@@ -209,6 +218,21 @@ class AutomatedModerationTransaction(Protocol):
     ) -> PersistedPublication | None:
         """Atomically transition an eligible auto_approved listing to published."""
 
+    def claim_next_expirable_listing(self, *, ttl_seconds: int) -> ClaimedExpirableListing | None:
+        """Claim the oldest published listing past its TTL using FOR UPDATE SKIP LOCKED."""
+
+    def lock_seller(self, seller_id: str) -> None:
+        """Lock the seller row with FOR NO KEY UPDATE NOWAIT without loading moderation facts."""
+
+    def persist_expiry(
+        self,
+        *,
+        listing_id: UUID,
+        expected_retry_generation: int,
+        ttl_seconds: int,
+    ) -> datetime | None:
+        """Guarded published -> expired transition; return expired_at or None if stale."""
+
 
 class AutomatedModerationUnitOfWork(Protocol):
     """Transaction boundary factory for automated moderation, publication, and deferral."""
@@ -233,6 +257,16 @@ class AutomatedModerationUnitOfWork(Protocol):
         defer_ms: int,
     ) -> bool:
         """Defer next_attempt_at for an auto_approved listing in a separate guarded transaction."""
+
+    def defer_published_listing(
+        self,
+        *,
+        listing_id: UUID,
+        expected_retry_generation: int,
+        defer_ms: int,
+        ttl_seconds: int,
+    ) -> bool:
+        """Defer next_attempt_at for a TTL-eligible published listing in a guarded transaction."""
 
 
 @dataclass(frozen=True, slots=True)

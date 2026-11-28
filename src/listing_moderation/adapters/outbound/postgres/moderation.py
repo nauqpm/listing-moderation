@@ -2,10 +2,11 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
+from datetime import datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import Connection, Engine, Select, Update, func, or_, select, update
+from sqlalchemy import Connection, DateTime, Engine, Select, Update, func, or_, select, update
 from sqlalchemy.exc import DBAPIError
 
 from listing_moderation.adapters.outbound.postgres.listings import (
@@ -24,6 +25,7 @@ from listing_moderation.application.errors import ApplicationError
 from listing_moderation.application.moderation import SellerLockContentionError
 from listing_moderation.application.ports import (
     ClaimedAutoApprovedListing,
+    ClaimedExpirableListing,
     ClaimedPendingListing,
     LockedListingForHumanDecision,
     PersistedAutomatedDecision,
@@ -66,6 +68,13 @@ _MODERATION_CLAIM_COLUMNS = (
 # Minimal columns needed for publication; excludes payload, content, and seller/category refs.
 _PUBLICATION_CLAIM_COLUMNS = (
     listings_table.c.id,
+    listings_table.c.retry_generation,
+)
+
+# Minimal columns needed for expiry: target identity, seller lock key, and stale-write guard.
+_EXPIRY_CLAIM_COLUMNS = (
+    listings_table.c.id,
+    listings_table.c.seller_id,
     listings_table.c.retry_generation,
 )
 
@@ -126,6 +135,28 @@ def _eligible_auto_approved_predicates() -> tuple[Any, ...]:
             listings_table.c.next_attempt_at <= func.now(),
         ),
     )
+
+
+def _eligible_published_predicates(clock: Any) -> tuple[Any, ...]:
+    """Shared guards for published listings awaiting expiry, evaluated against ``clock``."""
+    return (
+        listings_table.c.status == ListingStatus.PUBLISHED.value,
+        listings_table.c.published_at.is_not(None),
+        listings_table.c.expired_at.is_(None),
+        listings_table.c.processing_blocked_at.is_(None),
+        or_(
+            listings_table.c.next_attempt_at.is_(None),
+            listings_table.c.next_attempt_at <= clock,
+        ),
+    )
+
+
+def build_ttl_due_predicate(ttl_seconds: int, clock: Any) -> Any:
+    """Inclusive TTL eligibility: published_at + ttl <= clock (no stored expires_at)."""
+    if ttl_seconds <= 0:
+        raise ValueError("ttl_seconds must be a positive integer.")
+    ttl = func.make_interval(0, 0, 0, 0, 0, 0, float(ttl_seconds))
+    return listings_table.c.published_at <= clock - ttl
 
 
 def _eligible_needs_human_predicates() -> tuple[Any, ...]:
@@ -353,6 +384,75 @@ def build_defer_auto_approved_listing_query(
     )
 
 
+def build_claim_next_expirable_listing_query(ttl_seconds: int) -> Select[Any]:
+    """Build the oldest-published-first expiry claim using FOR UPDATE SKIP LOCKED.
+
+    Uses the stable ``now()`` so the TTL cutoff can bound a scan of
+    ix_listings_expiry_candidates (published_at ASC, id ASC WHERE status = 'published').
+    """
+    return (
+        select(*_EXPIRY_CLAIM_COLUMNS)
+        .where(
+            *_eligible_published_predicates(func.now()),
+            build_ttl_due_predicate(ttl_seconds, func.now()),
+        )
+        .order_by(listings_table.c.published_at.asc(), listings_table.c.id.asc())
+        .limit(1)
+        .with_for_update(skip_locked=True)
+    )
+
+
+def build_persist_expiry_query(
+    *,
+    listing_id: UUID,
+    expected_retry_generation: int,
+    ttl_seconds: int,
+) -> Update:
+    """Build the guarded published -> expired UPDATE, rechecked on the live database clock.
+
+    ``clock_timestamp()`` is read after the target and seller locks are held, unlike ``now()``
+    (transaction start). Only status, expired_at, and failure metadata change.
+    """
+    clock = func.clock_timestamp(type_=DateTime(timezone=True))
+    return (
+        update(listings_table)
+        .where(
+            listings_table.c.id == listing_id,
+            listings_table.c.retry_generation == expected_retry_generation,
+            *_eligible_published_predicates(clock),
+            build_ttl_due_predicate(ttl_seconds, clock),
+        )
+        .values(
+            status=ListingStatus.EXPIRED.value,
+            expired_at=clock,
+            failure_count=0,
+            next_attempt_at=None,
+            last_error_code=None,
+            last_failed_at=None,
+        )
+        .returning(listings_table.c.expired_at)
+    )
+
+
+def build_defer_published_listing_query(
+    *,
+    listing_id: UUID,
+    expected_retry_generation: int,
+    defer_ms: int,
+    ttl_seconds: int,
+) -> Update:
+    """Build the guarded UPDATE deferring next_attempt_at for a TTL-eligible published listing."""
+    return _build_defer_listing_query(
+        listing_id=listing_id,
+        expected_retry_generation=expected_retry_generation,
+        defer_ms=defer_ms,
+        eligibility_predicates=(
+            *_eligible_published_predicates(func.now()),
+            build_ttl_due_predicate(ttl_seconds, func.now()),
+        ),
+    )
+
+
 def build_lock_listing_for_human_decision_query(listing_id: UUID) -> Select[Any]:
     """Build the target listing row lock query using FOR UPDATE (without SKIP LOCKED)."""
     return (
@@ -362,12 +462,12 @@ def build_lock_listing_for_human_decision_query(listing_id: UUID) -> Select[Any]
     )
 
 
-def build_lock_seller_for_approval_query(seller_id: str) -> Select[Any]:
-    """Build the bounded blocking seller lock query using FOR NO KEY UPDATE."""
+def build_lock_seller_for_approval_query(seller_id: str, *, nowait: bool = False) -> Select[Any]:
+    """Build the seller-only row lock (FOR NO KEY UPDATE, optionally NOWAIT)."""
     return (
         select(sellers_table.c.id)
         .where(sellers_table.c.id == seller_id)
-        .with_for_update(key_share=True)
+        .with_for_update(key_share=True, nowait=nowait)
     )
 
 
@@ -469,12 +569,7 @@ class PostgresAutomatedModerationTransaction:
             raise ModerationFactError(str(exc)) from exc
 
     def lock_and_load_seller(self, seller_id: str) -> Seller:
-        try:
-            row = self._conn.execute(build_lock_seller_query(seller_id)).mappings().one_or_none()
-        except DBAPIError as exc:
-            if _extract_pg_sqlstate(exc) == _LOCK_NOT_AVAILABLE_SQLSTATE:
-                raise SellerLockContentionError() from None
-            raise
+        row = self._execute_nowait(build_lock_seller_query(seller_id))
         if row is None:
             raise ModerationFactError(f"Missing seller reference record '{seller_id}'.")
         try:
@@ -594,6 +689,48 @@ class PostgresAutomatedModerationTransaction:
             published_at=row["published_at"],
         )
 
+    def claim_next_expirable_listing(self, *, ttl_seconds: int) -> ClaimedExpirableListing | None:
+        row = (
+            self._conn.execute(build_claim_next_expirable_listing_query(ttl_seconds))
+            .mappings()
+            .one_or_none()
+        )
+        if row is None:
+            return None
+        return ClaimedExpirableListing(
+            listing_id=row["id"],
+            seller_id=row["seller_id"],
+            retry_generation=row["retry_generation"],
+        )
+
+    def lock_seller(self, seller_id: str) -> None:
+        stmt = build_lock_seller_for_approval_query(seller_id, nowait=True)
+        if self._execute_nowait(stmt) is None:
+            raise ModerationFactError(f"Missing seller reference record '{seller_id}'.")
+
+    def persist_expiry(
+        self,
+        *,
+        listing_id: UUID,
+        expected_retry_generation: int,
+        ttl_seconds: int,
+    ) -> datetime | None:
+        stmt = build_persist_expiry_query(
+            listing_id=listing_id,
+            expected_retry_generation=expected_retry_generation,
+            ttl_seconds=ttl_seconds,
+        )
+        return self._conn.execute(stmt).scalar_one_or_none()
+
+    def _execute_nowait(self, stmt: Select[Any]) -> Any:
+        """Execute a NOWAIT row lock, mapping SQLSTATE 55P03 to seller lock contention."""
+        try:
+            return self._conn.execute(stmt).mappings().one_or_none()
+        except DBAPIError as exc:
+            if _extract_pg_sqlstate(exc) == _LOCK_NOT_AVAILABLE_SQLSTATE:
+                raise SellerLockContentionError() from None
+            raise
+
 
 class PostgresAutomatedModerationUnitOfWork:
     """Opens READ COMMITTED worker transactions and separate guarded defer transactions."""
@@ -647,6 +784,22 @@ class PostgresAutomatedModerationUnitOfWork:
             defer_ms=defer_ms,
         )
         return self._execute_defer(stmt, operation="auto_approved listing deferral")
+
+    def defer_published_listing(
+        self,
+        *,
+        listing_id: UUID,
+        expected_retry_generation: int,
+        defer_ms: int,
+        ttl_seconds: int,
+    ) -> bool:
+        stmt = build_defer_published_listing_query(
+            listing_id=listing_id,
+            expected_retry_generation=expected_retry_generation,
+            defer_ms=defer_ms,
+            ttl_seconds=ttl_seconds,
+        )
+        return self._execute_defer(stmt, operation="published listing deferral")
 
 
 class PostgresHumanModerationTransaction:
