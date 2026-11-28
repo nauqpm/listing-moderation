@@ -8,6 +8,7 @@ from listing_moderation.domain.listings import (
     HumanOutcome,
     ListingRecord,
     ListingStatus,
+    ListingView,
 )
 
 
@@ -87,16 +88,17 @@ class ListingResponse(BaseModel):
     decision: DecisionResponse | None = None
 
     @classmethod
-    def from_record(cls, record: ListingRecord) -> "ListingResponse":
+    def from_record(cls, record: ListingRecord | ListingView) -> "ListingResponse":
+        current = record.current_decision
         decision: DecisionResponse | None = None
-        if record.current_outcome is not None:
-            reasons = [
-                ReasonResponse.model_validate(reason) for reason in (record.current_reasons or [])
-            ]
+        decided_at: datetime | None = None
+        if current is not None:
+            reasons = [ReasonResponse.model_validate(reason) for reason in current.reasons]
             decision = DecisionResponse(
-                outcome=record.current_outcome,
+                outcome=current.outcome,
                 reasons=reasons,
             )
+            decided_at = current.decided_at
         return cls(
             id=str(record.id),
             seller_id=record.seller_id,
@@ -106,7 +108,7 @@ class ListingResponse(BaseModel):
             category_id=record.category_id,
             status=record.status,
             created_at=record.created_at,
-            decided_at=record.current_decided_at,
+            decided_at=decided_at,
             decision=decision,
         )
 

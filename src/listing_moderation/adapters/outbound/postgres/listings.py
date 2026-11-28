@@ -5,7 +5,18 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import Connection, Engine, RowMapping, Text, bindparam, cast, func, insert, select
+from sqlalchemy import (
+    Connection,
+    Engine,
+    RowMapping,
+    Select,
+    Text,
+    bindparam,
+    cast,
+    func,
+    insert,
+    select,
+)
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import (
@@ -24,15 +35,17 @@ from listing_moderation.adapters.outbound.postgres.schema import (
     listings_table,
     sellers_table,
 )
+from listing_moderation.application.errors import (
+    ApplicationError,
+    DatabaseInternalError,
+    DatabaseUnavailableError,
+)
 from listing_moderation.application.ports import (
     AcceptedListing,
     IdempotencyLookupResult,
 )
 from listing_moderation.application.submissions import (
-    DatabaseInternalError,
-    DatabaseUnavailableError,
     JsonbRepresentabilityError,
-    SubmissionError,
     UnknownCategoryError,
     UnknownSellerError,
 )
@@ -41,10 +54,31 @@ from listing_moderation.domain.listings import (
     HumanOutcome,
     ListingRecord,
     ListingStatus,
+    ListingView,
     normalize_duplicate_text,
 )
 
 logger = logging.getLogger(__name__)
+
+# Minimal column projection required for public GET /v1/listings and GET /v1/listings/{id}.
+# Intentionally excludes idempotency_key, submission_payload, normalized text,
+# published_at, expired_at, and all retry metadata columns.
+_PUBLIC_LISTING_COLUMNS = (
+    listings_table.c.id,
+    listings_table.c.seller_id,
+    listings_table.c.category_id,
+    listings_table.c.title,
+    listings_table.c.description,
+    listings_table.c.price_vnd,
+    listings_table.c.status,
+    listings_table.c.created_at,
+    listings_table.c.automated_outcome,
+    listings_table.c.automated_reasons,
+    listings_table.c.automated_decided_at,
+    listings_table.c.human_outcome,
+    listings_table.c.human_reasons,
+    listings_table.c.human_decided_at,
+)
 
 # PostgreSQL SQLSTATE codes specifically representing invalid/unrepresentable JSONB input.
 _JSONB_INPUT_SQLSTATES: frozenset[str] = frozenset(
@@ -292,6 +326,27 @@ class PostgresListingSubmissionTransaction:
         )
 
 
+def _raise_classified_database_error(exc: Exception, *, operation: str) -> None:
+    """Log sanitized database failure metadata and raise an application database error."""
+    if is_transient_database_error(exc):
+        logger.warning(
+            "Transient database error during %s: type=%s sqlstate=%s",
+            operation,
+            type(exc).__name__,
+            _extract_pg_sqlstate(exc),
+        )
+        raise DatabaseUnavailableError() from None
+    if isinstance(exc, SQLAlchemyError):
+        logger.error(
+            "Unexpected database error during %s: type=%s sqlstate=%s",
+            operation,
+            type(exc).__name__,
+            _extract_pg_sqlstate(exc),
+        )
+        raise DatabaseInternalError() from None
+    raise exc
+
+
 class PostgresListingSubmissionUnitOfWork:
     """Opens READ COMMITTED transactions and classifies transient DB infrastructure errors."""
 
@@ -303,24 +358,125 @@ class PostgresListingSubmissionUnitOfWork:
         try:
             with self._engine.connect() as conn, conn.begin():
                 yield PostgresListingSubmissionTransaction(conn)
-        except SubmissionError:
+        except ApplicationError:
             raise
         except Exception as exc:
-            if is_transient_database_error(exc):
-                logger.warning(
-                    "Transient database error during submission: type=%s sqlstate=%s",
-                    type(exc).__name__,
-                    _extract_pg_sqlstate(exc),
-                )
-                raise DatabaseUnavailableError() from None
-            if isinstance(exc, SQLAlchemyError):
-                logger.error(
-                    "Unexpected database error during submission: type=%s sqlstate=%s",
-                    type(exc).__name__,
-                    _extract_pg_sqlstate(exc),
-                )
-                raise DatabaseInternalError() from None
+            _raise_classified_database_error(exc, operation="submission")
+
+
+def row_to_listing_view(row: RowMapping | Mapping[str, Any]) -> ListingView:
+    """Map a minimal public listing query row to a domain ListingView projection."""
+    return ListingView(
+        id=row["id"],
+        seller_id=row["seller_id"],
+        category_id=row["category_id"],
+        title=row["title"],
+        description=row["description"],
+        price_vnd=row["price_vnd"],
+        status=ListingStatus(row["status"]),
+        created_at=row["created_at"],
+        automated_outcome=(
+            AutomatedOutcome(row["automated_outcome"])
+            if row["automated_outcome"] is not None
+            else None
+        ),
+        automated_reasons=row["automated_reasons"],
+        automated_decided_at=row["automated_decided_at"],
+        human_outcome=(
+            HumanOutcome(row["human_outcome"]) if row["human_outcome"] is not None else None
+        ),
+        human_reasons=row["human_reasons"],
+        human_decided_at=row["human_decided_at"],
+    )
+
+
+def build_listing_detail_query(listing_id: UUID) -> Select[Any]:
+    """Build the parameterized, non-locking detail SELECT for GET /v1/listings/{id}."""
+    return select(*_PUBLIC_LISTING_COLUMNS).where(listings_table.c.id == listing_id)
+
+
+def build_listing_collection_query(
+    *,
+    seller_id: str | None = None,
+    status: ListingStatus | None = None,
+    limit: int = 20,
+) -> Select[Any]:
+    """Build the parameterized, non-locking collection SELECT for GET /v1/listings."""
+    stmt = select(*_PUBLIC_LISTING_COLUMNS)
+    if seller_id is not None:
+        stmt = stmt.where(listings_table.c.seller_id == seller_id)
+    if status is not None:
+        stmt = stmt.where(listings_table.c.status == status.value)
+    return stmt.order_by(
+        listings_table.c.created_at.desc(),
+        listings_table.c.id.desc(),
+    ).limit(limit)
+
+
+def select_listing_view_by_id(conn: Connection, listing_id: UUID) -> ListingView | None:
+    """Fetch a minimal public listing projection by primary key without row locks."""
+    row = conn.execute(build_listing_detail_query(listing_id)).mappings().one_or_none()
+    if row is None:
+        return None
+    return row_to_listing_view(row)
+
+
+def select_listing_views(
+    conn: Connection,
+    *,
+    seller_id: str | None = None,
+    status: ListingStatus | None = None,
+    limit: int = 20,
+) -> list[ListingView]:
+    """Fetch matching public listing projections newest first (created_at DESC, id DESC)."""
+    rows = (
+        conn.execute(
+            build_listing_collection_query(
+                seller_id=seller_id,
+                status=status,
+                limit=limit,
+            )
+        )
+        .mappings()
+        .all()
+    )
+    return [row_to_listing_view(row) for row in rows]
+
+
+class PostgresListingQueryStore:
+    """Read-only PostgreSQL adapter executing single-statement committed listing queries."""
+
+    def __init__(self, engine: Engine) -> None:
+        self._engine = engine
+
+    @contextmanager
+    def _read_connection(self, *, operation: str) -> Iterator[Connection]:
+        try:
+            with self._engine.connect() as conn:
+                yield conn
+        except ApplicationError:
             raise
+        except Exception as exc:
+            _raise_classified_database_error(exc, operation=operation)
+
+    def get_by_id(self, listing_id: UUID) -> ListingView | None:
+        with self._read_connection(operation="listing detail read") as conn:
+            return select_listing_view_by_id(conn, listing_id)
+
+    def list_listings(
+        self,
+        *,
+        seller_id: str | None = None,
+        status: ListingStatus | None = None,
+        limit: int = 20,
+    ) -> list[ListingView]:
+        with self._read_connection(operation="listing collection read") as conn:
+            return select_listing_views(
+                conn,
+                seller_id=seller_id,
+                status=status,
+                limit=limit,
+            )
 
 
 def row_to_listing_record(row: RowMapping | Mapping[str, Any]) -> ListingRecord:

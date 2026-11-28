@@ -3,7 +3,7 @@ from dataclasses import dataclass
 from typing import Protocol
 from uuid import UUID
 
-from listing_moderation.domain.listings import ListingStatus
+from listing_moderation.domain.listings import ListingStatus, ListingView
 from listing_moderation.domain.reference_data import SeedDataset
 
 
@@ -95,3 +95,19 @@ class ListingSubmissionUnitOfWork(Protocol):
 
     def transaction(self) -> AbstractContextManager[ListingSubmissionTransaction]:
         """Open a READ COMMITTED transaction, committing on clean exit and rolling back on error."""
+
+
+class ListingQueryStore(Protocol):
+    """Outbound port for read-only listing detail and collection queries."""
+
+    def get_by_id(self, listing_id: UUID) -> ListingView | None:
+        """Fetch a single committed listing read projection by primary key."""
+
+    def list_listings(
+        self,
+        *,
+        seller_id: str | None = None,
+        status: ListingStatus | None = None,
+        limit: int = 20,
+    ) -> list[ListingView]:
+        """Fetch matching committed listing projections ordered by created_at DESC, id DESC."""

@@ -557,7 +557,7 @@ def test_http_validation_errors_never_leak_raw_user_inputs() -> None:
         assert secret not in bad_q.text
 
 
-def test_production_app_preserves_health_and_leaves_business_routes_unimplemented() -> None:
+def test_production_app_preserves_health_and_leaves_human_decision_unimplemented() -> None:
     app = create_app(health_service=HealthService(_StubReadinessChecker(ready=True)))
     with TestClient(app) as client:
         assert client.get("/livez").status_code == 200
@@ -566,8 +566,14 @@ def test_production_app_preserves_health_and_leaves_business_routes_unimplemente
         assert client.get("/readyz").json() == {"status": "ok"}
 
         for method, path, expected_status, expected_code in (
-            ("GET", "/v1/listings", 405, "method_not_allowed"),
-            ("GET", "/v1/listings/550e8400-e29b-41d4-a716-446655440000", 404, "not_found"),
+            ("GET", "/v1/listings", 503, "service_unavailable"),
+            (
+                "GET",
+                "/v1/listings/550e8400-e29b-41d4-a716-446655440000",
+                503,
+                "service_unavailable",
+            ),
+            ("GET", "/v1/listings/not-a-uuid", 404, "listing_not_found"),
             (
                 "POST",
                 "/v1/listings/550e8400-e29b-41d4-a716-446655440000/decision",

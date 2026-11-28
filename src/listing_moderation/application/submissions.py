@@ -3,6 +3,11 @@ from dataclasses import dataclass
 from enum import StrEnum
 from uuid import UUID, uuid4
 
+from listing_moderation.application.errors import (
+    ApplicationError,
+    DatabaseInternalError,
+    DatabaseUnavailableError,
+)
 from listing_moderation.application.ports import (
     IdempotencyLookupResult,
     ListingSubmissionUnitOfWork,
@@ -10,7 +15,7 @@ from listing_moderation.application.ports import (
 from listing_moderation.domain.listings import ListingStatus
 
 
-class SubmissionError(Exception):
+class SubmissionError(ApplicationError):
     """Base application error for listing submission failures."""
 
 
@@ -30,12 +35,19 @@ class UnknownCategoryError(SubmissionError):
     """Raised when the referenced category does not exist."""
 
 
-class DatabaseUnavailableError(SubmissionError):
-    """Raised when PostgreSQL is temporarily unavailable or fails with a retryable infra error."""
-
-
-class DatabaseInternalError(SubmissionError):
-    """Raised on unexpected non-transient database errors without leaking driver diagnostics."""
+__all__ = [
+    "DatabaseInternalError",
+    "DatabaseUnavailableError",
+    "IdempotencyConflictError",
+    "JsonbRepresentabilityError",
+    "ListingSubmissionService",
+    "SubmissionError",
+    "SubmissionOutcome",
+    "SubmitListingCommand",
+    "SubmitListingResult",
+    "UnknownCategoryError",
+    "UnknownSellerError",
+]
 
 
 class SubmissionOutcome(StrEnum):

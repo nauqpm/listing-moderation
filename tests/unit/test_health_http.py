@@ -56,8 +56,6 @@ def test_readyz_returns_503_when_not_ready() -> None:
 @pytest.mark.parametrize(
     ("method", "path", "expected_status"),
     [
-        ("GET", "/v1/listings", 405),
-        ("GET", "/v1/listings/listing-1", 404),
         ("POST", "/v1/listings/listing-1/decision", 404),
     ],
 )
