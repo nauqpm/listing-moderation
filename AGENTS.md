@@ -32,3 +32,15 @@ Use either tool as the implementer and, when available, the other as an independ
 - Preserve user edits and the original `seed/` and `openapi.yaml`. Read `BRIEF.md` locally only and never stage, commit, or share it. Keep project material private.
 - Run integration checks in the isolated Compose environment. Confirm the database target before migrations, seed runs, or cleanup.
 - Inspect Git diff and status before handing off. Obtain explicit approval for commits, tags, and pushes. Use a natural English commit message without milestone IDs or tags when asked to commit.
+
+
+## Simplicity and Maintainability
+
+- Implement the smallest correct solution that satisfies the brief and accepted assumptions.
+- Prefer clear functions and existing domain models over speculative abstractions.
+- Keep business logic readable enough to explain during a technical interview.
+- Avoid duplicate validation, unnecessary wrappers, generic frameworks, and premature extensibility.
+- Prefer cohesive modules and short functions. Investigate excessive complexity before adding more code.
+- Do not optimize for line count or test count at the expense of correctness.
+- Preserve concurrency, transaction, and data-integrity guarantees when simplifying code.
+- Justify new abstractions with concrete requirements rather than hypothetical future needs.
