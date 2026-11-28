@@ -4,6 +4,8 @@ This folder contains the API contract and seed data for the exercise. Start with
 `BRIEF.md`, sent alongside this zip in the same email. It contains the exercise, and
 §7 explains how to submit.
 
+Project documentation and agent instructions are in ARCHITECTURE.md, ASSUMPTIONS.md, AI-NOTES.md, and AGENTS.md. Tool-specific discovery wrappers are CLAUDE.md, GEMINI.md, and .cursor/rules/listing-moderation.mdc. These do not replace the external BRIEF.md; read that brief first when it is available.
+
 | Path                          | What it is                                                                |
 | ----------------------------- | ------------------------------------------------------------------------- |
 | `BRIEF.md` (email attachment) | The exercise. Read this first, and read §3 and §5 carefully.              |
