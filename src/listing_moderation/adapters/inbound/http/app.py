@@ -12,8 +12,12 @@ from listing_moderation.adapters.outbound.postgres.listings import (
     PostgresListingQueryStore,
     PostgresListingSubmissionUnitOfWork,
 )
+from listing_moderation.adapters.outbound.postgres.moderation import (
+    PostgresHumanModerationUnitOfWork,
+)
 from listing_moderation.adapters.outbound.postgres.repositories import PostgresReadinessChecker
 from listing_moderation.application.health import HealthService
+from listing_moderation.application.moderation import HumanModerationService
 from listing_moderation.application.queries import ListingQueryService
 from listing_moderation.application.submissions import ListingSubmissionService
 from listing_moderation.config import Settings, load_settings
@@ -25,6 +29,7 @@ def create_app(
     health_service: HealthService | None = None,
     submission_service: ListingSubmissionService | None = None,
     query_service: ListingQueryService | None = None,
+    human_decision_service: HumanModerationService | None = None,
 ) -> FastAPI:
     """Build the FastAPI application with explicit dependency wiring."""
     engine: Engine | None = None
@@ -64,6 +69,13 @@ def create_app(
     else:
         wired_query = None
 
+    if human_decision_service is not None:
+        wired_human_decision: HumanModerationService | None = human_decision_service
+    elif engine is not None:
+        wired_human_decision = HumanModerationService(PostgresHumanModerationUnitOfWork(engine))
+    else:
+        wired_human_decision = None
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         try:
@@ -80,6 +92,7 @@ def create_app(
     app.state.health_service = wired_health
     app.state.submission_service = wired_submission
     app.state.query_service = wired_query
+    app.state.human_decision_service = wired_human_decision
     register_exception_handlers(app)
     app.include_router(health_router)
     app.include_router(listings_router)

@@ -11,6 +11,7 @@ from listing_moderation.domain.listings import (
     ACTIVE_LISTING_STATUSES,
     AutomatedOutcome,
     DuplicateIdentity,
+    HumanOutcome,
     ListingStatus,
 )
 from listing_moderation.domain.reference_data import BannedKeyword, Category, Seller
@@ -354,3 +355,29 @@ def evaluate_automated_moderation(
     return evaluate_post_r1_moderation(
         listing=listing, seller=seller, category=category, duplicate_check=resolved
     )
+
+
+def build_human_decision_reason(
+    *,
+    outcome: HumanOutcome,
+    moderator_id: str,
+    note: str | None = None,
+) -> ModerationReason:
+    """Build the deterministic HUMAN reason preserving omitted vs empty note semantics."""
+    if not isinstance(outcome, HumanOutcome):
+        raise ModerationFactError("Human decision outcome must be a valid HumanOutcome.")
+    if not isinstance(moderator_id, str):
+        raise ModerationFactError("moderator_id must be a string.")
+    if note is not None and not isinstance(note, str):
+        raise ModerationFactError("note must be a string when provided.")
+
+    detail: dict[str, Any] = {"moderator_id": moderator_id}
+    if note is not None:
+        detail["note"] = note
+
+    message = (
+        "Approved by human moderator."
+        if outcome is HumanOutcome.APPROVED
+        else "Rejected by human moderator."
+    )
+    return ModerationReason(rule_id="HUMAN", message=message, detail=detail)

@@ -19,6 +19,8 @@ class ErrorCode(StrEnum):
     INVALID_QUERY = "invalid_query"
     LISTING_NOT_FOUND = "listing_not_found"
     IDEMPOTENCY_CONFLICT = "idempotency_conflict"
+    INVALID_LISTING_STATUS = "invalid_listing_status"
+    DUPLICATE_ACTIVE_LISTING = "duplicate_active_listing"
     PAYLOAD_TOO_LARGE = "payload_too_large"
     UNKNOWN_SELLER = "unknown_seller"
     UNKNOWN_CATEGORY = "unknown_category"
@@ -97,6 +99,22 @@ class IdempotencyConflictApiError(ApiError):
     status_code = status.HTTP_409_CONFLICT
     code = ErrorCode.IDEMPOTENCY_CONFLICT
     default_message = "Idempotency-Key was already used with a different request payload."
+
+
+class InvalidListingStatusApiError(ApiError):
+    """HTTP 409 error when a listing is not awaiting human review."""
+
+    status_code = status.HTTP_409_CONFLICT
+    code = ErrorCode.INVALID_LISTING_STATUS
+    default_message = "Listing is not awaiting human review."
+
+
+class DuplicateActiveListingApiError(ApiError):
+    """HTTP 409 error when approving a listing would duplicate an active listing."""
+
+    status_code = status.HTTP_409_CONFLICT
+    code = ErrorCode.DUPLICATE_ACTIVE_LISTING
+    default_message = "An active duplicate listing already exists for this seller."
 
 
 class UnknownSellerApiError(ApiError):

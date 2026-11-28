@@ -9,8 +9,10 @@ from sqlalchemy import Connection, Engine, Select, Update, func, or_, select, up
 from sqlalchemy.exc import DBAPIError
 
 from listing_moderation.adapters.outbound.postgres.listings import (
+    _PUBLIC_LISTING_COLUMNS,
     _extract_pg_sqlstate,
     _raise_classified_database_error,
+    row_to_listing_view,
 )
 from listing_moderation.adapters.outbound.postgres.schema import (
     banned_keywords_table,
@@ -23,6 +25,7 @@ from listing_moderation.application.moderation import SellerLockContentionError
 from listing_moderation.application.ports import (
     ClaimedAutoApprovedListing,
     ClaimedPendingListing,
+    LockedListingForHumanDecision,
     PersistedAutomatedDecision,
     PersistedPublication,
 )
@@ -30,7 +33,9 @@ from listing_moderation.domain.listings import (
     ACTIVE_LISTING_STATUSES,
     AutomatedOutcome,
     DuplicateIdentity,
+    HumanOutcome,
     ListingStatus,
+    ListingView,
 )
 from listing_moderation.domain.moderation import (
     ActiveDuplicateCandidate,
@@ -62,6 +67,25 @@ _MODERATION_CLAIM_COLUMNS = (
 _PUBLICATION_CLAIM_COLUMNS = (
     listings_table.c.id,
     listings_table.c.retry_generation,
+)
+
+# Minimal columns needed for human-decision locking & R3 check; excludes payload and retry fields.
+_HUMAN_DECISION_LOCK_COLUMNS = (
+    listings_table.c.id,
+    listings_table.c.seller_id,
+    listings_table.c.category_id,
+    listings_table.c.title,
+    listings_table.c.description,
+    listings_table.c.price_vnd,
+    listings_table.c.status,
+    listings_table.c.automated_outcome,
+    listings_table.c.automated_reasons.is_not(None).label("has_automated_reasons"),
+    listings_table.c.automated_decided_at.is_not(None).label("has_automated_decided_at"),
+    listings_table.c.human_outcome.is_not(None).label("has_human_outcome"),
+    listings_table.c.human_reasons.is_not(None).label("has_human_reasons"),
+    listings_table.c.human_decided_at.is_not(None).label("has_human_decided_at"),
+    listings_table.c.published_at.is_not(None).label("has_published_at"),
+    listings_table.c.expired_at.is_not(None).label("has_expired_at"),
 )
 
 _ACTIVE_STATUS_VALUES: tuple[str, ...] = tuple(
@@ -101,6 +125,21 @@ def _eligible_auto_approved_predicates() -> tuple[Any, ...]:
             listings_table.c.next_attempt_at.is_(None),
             listings_table.c.next_attempt_at <= func.now(),
         ),
+    )
+
+
+def _eligible_needs_human_predicates() -> tuple[Any, ...]:
+    """Shared eligibility guards for atomic human moderation resolution writes."""
+    return (
+        listings_table.c.status == ListingStatus.NEEDS_HUMAN.value,
+        listings_table.c.automated_outcome == AutomatedOutcome.ESCALATED.value,
+        listings_table.c.automated_reasons.is_not(None),
+        listings_table.c.automated_decided_at.is_not(None),
+        listings_table.c.human_outcome.is_(None),
+        listings_table.c.human_reasons.is_(None),
+        listings_table.c.human_decided_at.is_(None),
+        listings_table.c.published_at.is_(None),
+        listings_table.c.expired_at.is_(None),
     )
 
 
@@ -314,6 +353,87 @@ def build_defer_auto_approved_listing_query(
     )
 
 
+def build_lock_listing_for_human_decision_query(listing_id: UUID) -> Select[Any]:
+    """Build the target listing row lock query using FOR UPDATE (without SKIP LOCKED)."""
+    return (
+        select(*_HUMAN_DECISION_LOCK_COLUMNS)
+        .where(listings_table.c.id == listing_id)
+        .with_for_update()
+    )
+
+
+def build_lock_seller_for_approval_query(seller_id: str) -> Select[Any]:
+    """Build the bounded blocking seller lock query using FOR NO KEY UPDATE."""
+    return (
+        select(sellers_table.c.id)
+        .where(sellers_table.c.id == seller_id)
+        .with_for_update(key_share=True)
+    )
+
+
+def build_persist_human_decision_query(
+    *,
+    listing_id: UUID,
+    outcome: HumanOutcome,
+    reasons: list[dict[str, Any]],
+) -> Update:
+    """Build the guarded atomic UPDATE persisting human resolution (and publication on approve)."""
+    values: dict[str, Any] = {
+        "status": (
+            ListingStatus.PUBLISHED.value
+            if outcome is HumanOutcome.APPROVED
+            else ListingStatus.REJECTED.value
+        ),
+        "human_outcome": outcome.value,
+        "human_reasons": reasons,
+        "human_decided_at": func.now(),
+    }
+    if outcome is HumanOutcome.APPROVED:
+        values["published_at"] = func.now()
+    return (
+        update(listings_table)
+        .where(
+            listings_table.c.id == listing_id,
+            *_eligible_needs_human_predicates(),
+        )
+        .values(**values)
+        .returning(*_PUBLIC_LISTING_COLUMNS)
+    )
+
+
+def _find_active_duplicates(
+    conn: Connection,
+    *,
+    exclude_listing_id: UUID,
+    identity: DuplicateIdentity,
+) -> DuplicateCheckResult:
+    """Execute the shared fresh ordinary non-locking R3 active-duplicate lookup."""
+    row = (
+        conn.execute(
+            build_active_duplicates_query(
+                exclude_listing_id=exclude_listing_id,
+                identity=identity,
+            )
+        )
+        .mappings()
+        .one_or_none()
+    )
+    if row is None:
+        return DuplicateCheckResult.no_match()
+    candidate = ActiveDuplicateCandidate(
+        listing_id=row["id"],
+        status=ListingStatus(row["status"]),
+        identity=DuplicateIdentity(
+            seller_id=row["seller_id"],
+            category_id=row["category_id"],
+            price_vnd=row["price_vnd"],
+            normalized_title=row["normalized_title"],
+            normalized_description=row["normalized_description"],
+        ),
+    )
+    return DuplicateCheckResult.completed((candidate,))
+
+
 class PostgresAutomatedModerationTransaction:
     """Adapter executing automated moderation queries on a single caller-owned connection."""
 
@@ -392,30 +512,11 @@ class PostgresAutomatedModerationTransaction:
         exclude_listing_id: UUID,
         identity: DuplicateIdentity,
     ) -> DuplicateCheckResult:
-        row = (
-            self._conn.execute(
-                build_active_duplicates_query(
-                    exclude_listing_id=exclude_listing_id,
-                    identity=identity,
-                )
-            )
-            .mappings()
-            .one_or_none()
+        return _find_active_duplicates(
+            self._conn,
+            exclude_listing_id=exclude_listing_id,
+            identity=identity,
         )
-        if row is None:
-            return DuplicateCheckResult.no_match()
-        candidate = ActiveDuplicateCandidate(
-            listing_id=row["id"],
-            status=ListingStatus(row["status"]),
-            identity=DuplicateIdentity(
-                seller_id=row["seller_id"],
-                category_id=row["category_id"],
-                price_vnd=row["price_vnd"],
-                normalized_title=row["normalized_title"],
-                normalized_description=row["normalized_description"],
-            ),
-        )
-        return DuplicateCheckResult.completed((candidate,))
 
     def persist_automated_decision(
         self,
@@ -546,3 +647,98 @@ class PostgresAutomatedModerationUnitOfWork:
             defer_ms=defer_ms,
         )
         return self._execute_defer(stmt, operation="auto_approved listing deferral")
+
+
+class PostgresHumanModerationTransaction:
+    """Adapter executing human-resolution queries on a single caller-owned connection."""
+
+    def __init__(self, conn: Connection) -> None:
+        self._conn = conn
+
+    def lock_listing_for_human_decision(
+        self,
+        listing_id: UUID,
+    ) -> LockedListingForHumanDecision | None:
+        row = (
+            self._conn.execute(build_lock_listing_for_human_decision_query(listing_id))
+            .mappings()
+            .one_or_none()
+        )
+        if row is None:
+            return None
+        listing = ModerationListingInput(
+            id=row["id"],
+            seller_id=row["seller_id"],
+            category_id=row["category_id"],
+            title=row["title"],
+            description=row["description"],
+            price_vnd=row["price_vnd"],
+        )
+        return LockedListingForHumanDecision(
+            listing=listing,
+            status=ListingStatus(row["status"]),
+            automated_outcome=(
+                AutomatedOutcome(row["automated_outcome"])
+                if row["automated_outcome"] is not None
+                else None
+            ),
+            has_automated_reasons=bool(row["has_automated_reasons"]),
+            has_automated_decided_at=bool(row["has_automated_decided_at"]),
+            has_human_decision=bool(
+                row["has_human_outcome"]
+                or row["has_human_reasons"]
+                or row["has_human_decided_at"]
+            ),
+            has_lifecycle_timestamps=bool(row["has_published_at"] or row["has_expired_at"]),
+        )
+
+    def lock_seller_for_approval(self, seller_id: str) -> None:
+        row = self._conn.execute(build_lock_seller_for_approval_query(seller_id)).one_or_none()
+        if row is None:
+            raise ModerationFactError(f"Missing seller reference record '{seller_id}'.")
+
+    def find_active_duplicates(
+        self,
+        *,
+        exclude_listing_id: UUID,
+        identity: DuplicateIdentity,
+    ) -> DuplicateCheckResult:
+        return _find_active_duplicates(
+            self._conn,
+            exclude_listing_id=exclude_listing_id,
+            identity=identity,
+        )
+
+    def persist_human_decision(
+        self,
+        *,
+        listing_id: UUID,
+        outcome: HumanOutcome,
+        reasons: list[dict[str, Any]],
+    ) -> ListingView | None:
+        stmt = build_persist_human_decision_query(
+            listing_id=listing_id,
+            outcome=outcome,
+            reasons=reasons,
+        )
+        row = self._conn.execute(stmt).mappings().one_or_none()
+        if row is None:
+            return None
+        return row_to_listing_view(row)
+
+
+class PostgresHumanModerationUnitOfWork:
+    """Opens READ COMMITTED transactions for atomic human moderation resolution."""
+
+    def __init__(self, engine: Engine) -> None:
+        self._engine = engine
+
+    @contextmanager
+    def transaction(self) -> Iterator[PostgresHumanModerationTransaction]:
+        try:
+            with self._engine.connect() as conn, conn.begin():
+                yield PostgresHumanModerationTransaction(conn)
+        except (ApplicationError, ModerationFactError):
+            raise
+        except Exception as exc:
+            _raise_classified_database_error(exc, operation="human moderation")

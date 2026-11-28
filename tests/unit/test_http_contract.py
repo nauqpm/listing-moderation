@@ -557,31 +557,42 @@ def test_http_validation_errors_never_leak_raw_user_inputs() -> None:
         assert secret not in bad_q.text
 
 
-def test_production_app_preserves_health_and_leaves_human_decision_unimplemented() -> None:
+def test_production_app_preserves_health_and_unconfigured_service_errors() -> None:
     app = create_app(health_service=HealthService(_StubReadinessChecker(ready=True)))
+    valid_decision = b'{"decision": "approve", "moderator_id": "mod-1"}'
     with TestClient(app) as client:
         assert client.get("/livez").status_code == 200
         assert client.get("/livez").json() == {"status": "ok"}
         assert client.get("/readyz").status_code == 200
         assert client.get("/readyz").json() == {"status": "ok"}
 
-        for method, path, expected_status, expected_code in (
-            ("GET", "/v1/listings", 503, "service_unavailable"),
+        for method, path, body, expected_status, expected_code in (
+            ("GET", "/v1/listings", None, 503, "service_unavailable"),
             (
                 "GET",
                 "/v1/listings/550e8400-e29b-41d4-a716-446655440000",
+                None,
                 503,
                 "service_unavailable",
             ),
-            ("GET", "/v1/listings/not-a-uuid", 404, "listing_not_found"),
+            ("GET", "/v1/listings/not-a-uuid", None, 404, "listing_not_found"),
             (
                 "POST",
                 "/v1/listings/550e8400-e29b-41d4-a716-446655440000/decision",
-                404,
-                "not_found",
+                valid_decision,
+                503,
+                "service_unavailable",
             ),
+            (
+                "POST",
+                "/v1/listings/not-a-uuid/decision",
+                valid_decision,
+                404,
+                "listing_not_found",
+            ),
+            ("GET", "/v1/does-not-exist", None, 404, "not_found"),
         ):
-            resp = client.request(method, path)
+            resp = client.request(method, path, content=body)
             _assert_error_envelope(resp, status_code=expected_status, code=expected_code)
 
     unready_app = create_app(health_service=HealthService(_StubReadinessChecker(ready=False)))

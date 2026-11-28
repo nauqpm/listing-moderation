@@ -7,6 +7,7 @@ from uuid import UUID
 from listing_moderation.domain.listings import (
     AutomatedOutcome,
     DuplicateIdentity,
+    HumanOutcome,
     ListingStatus,
     ListingView,
 )
@@ -232,3 +233,65 @@ class AutomatedModerationUnitOfWork(Protocol):
         defer_ms: int,
     ) -> bool:
         """Defer next_attempt_at for an auto_approved listing in a separate guarded transaction."""
+
+
+@dataclass(frozen=True, slots=True)
+class LockedListingForHumanDecision:
+    """Locked listing snapshot inspected inside a human-resolution transaction."""
+
+    listing: ModerationListingInput
+    status: ListingStatus
+    automated_outcome: AutomatedOutcome | None
+    has_automated_reasons: bool
+    has_automated_decided_at: bool
+    has_human_decision: bool
+    has_lifecycle_timestamps: bool
+
+    @property
+    def is_eligible_for_human_decision(self) -> bool:
+        """Return True iff the locked listing is awaiting human resolution with valid escalation."""
+        return (
+            self.status is ListingStatus.NEEDS_HUMAN
+            and self.automated_outcome is AutomatedOutcome.ESCALATED
+            and self.has_automated_reasons
+            and self.has_automated_decided_at
+            and not self.has_human_decision
+            and not self.has_lifecycle_timestamps
+        )
+
+
+class HumanModerationTransaction(Protocol):
+    """Database operations executed within a single READ COMMITTED human-resolution transaction."""
+
+    def lock_listing_for_human_decision(
+        self,
+        listing_id: UUID,
+    ) -> LockedListingForHumanDecision | None:
+        """Lock the target listing by ID with FOR UPDATE (without SKIP LOCKED)."""
+
+    def lock_seller_for_approval(self, seller_id: str) -> None:
+        """Acquire a bounded blocking FOR NO KEY UPDATE lock on the seller row."""
+
+    def find_active_duplicates(
+        self,
+        *,
+        exclude_listing_id: UUID,
+        identity: DuplicateIdentity,
+    ) -> DuplicateCheckResult:
+        """Run a fresh non-locking SELECT for active duplicates matching identity."""
+
+    def persist_human_decision(
+        self,
+        *,
+        listing_id: UUID,
+        outcome: HumanOutcome,
+        reasons: list[dict[str, Any]],
+    ) -> ListingView | None:
+        """Atomically persist the human decision (and publication on approval) if guards hold."""
+
+
+class HumanModerationUnitOfWork(Protocol):
+    """Transaction boundary factory for human moderation resolution use cases."""
+
+    def transaction(self) -> AbstractContextManager[HumanModerationTransaction]:
+        """Open a READ COMMITTED transaction, committing on clean exit and rolling back on error."""

@@ -1028,7 +1028,7 @@ def test_database_outage_503_and_unexpected_db_error_500_and_connection_release(
         pool_engine.dispose()
 
 
-def test_human_decision_endpoint_remains_unimplemented(
+def test_human_decision_endpoint_returns_listing_not_found_for_unknown_id(
     clean_db_engine: Engine,
     database_url: str,
     seed_dir: Path,
@@ -1041,4 +1041,4 @@ def test_human_decision_endpoint_remains_unimplemented(
             content=b'{"decision":"approve","moderator_id":"m-1"}',
             headers={"Content-Type": "application/json"},
         )
-    _assert_error(resp, status_code=404, code="not_found")
+    _assert_error(resp, status_code=404, code="listing_not_found")

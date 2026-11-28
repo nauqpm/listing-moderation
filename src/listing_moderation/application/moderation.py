@@ -18,12 +18,20 @@ from listing_moderation.application.ports import (
     AutomatedModerationUnitOfWork,
     ClaimedAutoApprovedListing,
     ClaimedPendingListing,
+    HumanModerationUnitOfWork,
 )
-from listing_moderation.domain.listings import AutomatedOutcome, ListingStatus
+from listing_moderation.domain.listings import (
+    AutomatedOutcome,
+    HumanOutcome,
+    ListingStatus,
+    ListingView,
+)
 from listing_moderation.domain.moderation import (
     ModerationFactError,
+    build_human_decision_reason,
     evaluate_post_r1_moderation,
     evaluate_pre_duplicate_moderation,
+    evaluate_r3_duplicate,
 )
 
 logger = logging.getLogger(__name__)
@@ -37,6 +45,22 @@ _OUTCOME_TO_STATUS: dict[AutomatedOutcome, ListingStatus] = {
 
 class SellerLockContentionError(ApplicationError):
     """Raised when a seller row lock (FOR NO KEY UPDATE NOWAIT) is already held."""
+
+
+class HumanModerationError(ApplicationError):
+    """Base application error for human moderation resolution failures."""
+
+
+class ListingNotFoundForDecisionError(HumanModerationError):
+    """Raised when the target listing for a human decision does not exist."""
+
+
+class InvalidListingStatusError(HumanModerationError):
+    """Raised when the target listing is not eligible for human moderation resolution."""
+
+
+class DuplicateActiveListingError(HumanModerationError):
+    """Raised when human approval conflicts with an existing active duplicate listing."""
 
 
 class ModerationPassStatus(StrEnum):
@@ -308,3 +332,67 @@ class AutomatedModerationService:
             listing_id=persisted.listing_id,
             published_at=persisted.published_at,
         )
+
+
+@dataclass(frozen=True, slots=True)
+class ResolveHumanDecisionCommand:
+    """Validated inbound command for resolving a listing awaiting human review."""
+
+    listing_id: UUID
+    outcome: HumanOutcome
+    moderator_id: str
+    note: str | None = None
+
+
+class HumanModerationService:
+    """Application use case owning the atomic READ COMMITTED human-resolution transaction."""
+
+    def __init__(self, uow: HumanModerationUnitOfWork) -> None:
+        self._uow = uow
+
+    def resolve(self, command: ResolveHumanDecisionCommand) -> ListingView:
+        """Apply a human approve/reject decision atomically and return the committed view.
+
+        Flow inside one READ COMMITTED transaction:
+        1. Lock target listing by ID with FOR UPDATE (no SKIP LOCKED).
+        2. Verify existence (404), needs_human status, valid automated escalation, and
+           absence of any existing human decision (409).
+        3. For approval only: acquire seller row lock (FOR NO KEY UPDATE, target-then-seller
+           lock order, bounded by session lock_timeout), execute a fresh ordinary active
+           duplicate SELECT, and reject with 409 duplicate_active_listing without mutating
+           the listing if an active duplicate exists.
+        4. Atomically persist human_outcome, structured HUMAN reason, human_decided_at,
+           status (published/rejected), and published_at (approval only) via guarded UPDATE.
+        5. Return the public ListingView only after confirmed commit.
+        """
+        reason = build_human_decision_reason(
+            outcome=command.outcome,
+            moderator_id=command.moderator_id,
+            note=command.note,
+        )
+        with self._uow.transaction() as tx:
+            locked = tx.lock_listing_for_human_decision(command.listing_id)
+            if locked is None:
+                raise ListingNotFoundForDecisionError()
+            if not locked.is_eligible_for_human_decision:
+                raise InvalidListingStatusError()
+
+            if command.outcome is HumanOutcome.APPROVED:
+                tx.lock_seller_for_approval(locked.listing.seller_id)
+                duplicate_check = tx.find_active_duplicates(
+                    exclude_listing_id=locked.listing.id,
+                    identity=locked.listing.duplicate_identity,
+                )
+                if evaluate_r3_duplicate(locked.listing, duplicate_check) is not None:
+                    raise DuplicateActiveListingError()
+
+            persisted = tx.persist_human_decision(
+                listing_id=locked.listing.id,
+                outcome=command.outcome,
+                reasons=[reason.to_dict()],
+            )
+            if persisted is None:
+                raise InvalidListingStatusError()
+
+        # Returned only after the transaction context manager commits without error.
+        return persisted

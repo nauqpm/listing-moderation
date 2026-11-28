@@ -6,8 +6,10 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 
 from listing_moderation.adapters.inbound.http.errors import (
+    DuplicateActiveListingApiError,
     IdempotencyConflictApiError,
     InternalServerApiError,
+    InvalidListingStatusApiError,
     InvalidRequestError,
     ListingNotFoundError,
     ServiceUnavailableApiError,
@@ -15,6 +17,7 @@ from listing_moderation.adapters.inbound.http.errors import (
     UnknownSellerApiError,
 )
 from listing_moderation.adapters.inbound.http.request_parsing import (
+    parse_human_decision_request,
     parse_idempotency_key,
     parse_listing_id_path,
     parse_listing_query,
@@ -27,12 +30,21 @@ from listing_moderation.adapters.inbound.http.schemas import (
     ListingResponse,
 )
 from listing_moderation.adapters.inbound.http.validation import (
+    HumanDecisionAction,
+    ValidatedHumanDecisionRequest,
     ValidatedListingQuery,
     ValidatedListingRequest,
 )
 from listing_moderation.application.errors import (
     DatabaseInternalError,
     DatabaseUnavailableError,
+)
+from listing_moderation.application.moderation import (
+    DuplicateActiveListingError,
+    HumanModerationService,
+    InvalidListingStatusError,
+    ListingNotFoundForDecisionError,
+    ResolveHumanDecisionCommand,
 )
 from listing_moderation.application.queries import (
     ListingQueryService,
@@ -47,6 +59,8 @@ from listing_moderation.application.submissions import (
     UnknownCategoryError,
     UnknownSellerError,
 )
+from listing_moderation.domain.listings import HumanOutcome
+from listing_moderation.domain.moderation import ModerationFactError
 
 router = APIRouter(tags=["listings"])
 
@@ -67,8 +81,18 @@ def get_query_service(request: Request) -> ListingQueryService:
     return service
 
 
+def get_human_decision_service(request: Request) -> HumanModerationService:
+    service: HumanModerationService | None = getattr(
+        request.app.state, "human_decision_service", None
+    )
+    if service is None:
+        raise ServiceUnavailableApiError()
+    return service
+
+
 SubmissionServiceDep = Annotated[ListingSubmissionService, Depends(get_submission_service)]
 QueryServiceDep = Annotated[ListingQueryService, Depends(get_query_service)]
+HumanDecisionServiceDep = Annotated[HumanModerationService, Depends(get_human_decision_service)]
 
 
 @router.post(
@@ -183,6 +207,55 @@ async def get_listing(
 
     if listing is None:
         raise ListingNotFoundError()
+
+    payload = ListingResponse.from_record(listing)
+    return JSONResponse(status_code=status.HTTP_200_OK, content=payload.model_dump(mode="json"))
+
+
+@router.post(
+    "/v1/listings/{id}/decision",
+    response_model=ListingResponse,
+    status_code=status.HTTP_200_OK,
+    responses={
+        status.HTTP_400_BAD_REQUEST: {"model": ErrorResponse},
+        status.HTTP_404_NOT_FOUND: {"model": ErrorResponse},
+        status.HTTP_409_CONFLICT: {"model": ErrorResponse},
+        status.HTTP_413_CONTENT_TOO_LARGE: {"model": ErrorResponse},
+        status.HTTP_503_SERVICE_UNAVAILABLE: {"model": ErrorResponse},
+        status.HTTP_500_INTERNAL_SERVER_ERROR: {"model": ErrorResponse},
+    },
+)
+async def decide_listing(
+    listing_id: Annotated[UUID, Depends(parse_listing_id_path)],
+    decision_request: Annotated[
+        ValidatedHumanDecisionRequest, Depends(parse_human_decision_request)
+    ],
+    human_decision_service: HumanDecisionServiceDep,
+) -> JSONResponse:
+    """Apply an atomic human moderator decision to a listing awaiting human review."""
+    outcome = (
+        HumanOutcome.APPROVED
+        if decision_request.decision is HumanDecisionAction.APPROVE
+        else HumanOutcome.REJECTED
+    )
+    command = ResolveHumanDecisionCommand(
+        listing_id=listing_id,
+        outcome=outcome,
+        moderator_id=decision_request.moderator_id,
+        note=decision_request.note,
+    )
+    try:
+        listing = await run_in_threadpool(human_decision_service.resolve, command)
+    except ListingNotFoundForDecisionError:
+        raise ListingNotFoundError() from None
+    except InvalidListingStatusError:
+        raise InvalidListingStatusApiError() from None
+    except DuplicateActiveListingError:
+        raise DuplicateActiveListingApiError() from None
+    except DatabaseUnavailableError:
+        raise ServiceUnavailableApiError() from None
+    except (DatabaseInternalError, ModerationFactError):
+        raise InternalServerApiError() from None
 
     payload = ListingResponse.from_record(listing)
     return JSONResponse(status_code=status.HTTP_200_OK, content=payload.model_dump(mode="json"))

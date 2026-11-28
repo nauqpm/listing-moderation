@@ -56,10 +56,11 @@ def test_readyz_returns_503_when_not_ready() -> None:
 @pytest.mark.parametrize(
     ("method", "path", "expected_status"),
     [
+        ("GET", "/v1/unknown-endpoint", 404),
         ("POST", "/v1/listings/listing-1/decision", 404),
     ],
 )
-def test_unimplemented_business_endpoints_are_not_stubbed_as_success(
+def test_unknown_and_malformed_business_routes_return_404(
     method: str, path: str, expected_status: int
 ) -> None:
     app = create_app(health_service=HealthService(_StubReadinessChecker(ready=True)))
