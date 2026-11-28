@@ -132,5 +132,5 @@ class PostgresReadinessChecker:
                 ).scalar_one_or_none()
                 return status == _BOOTSTRAP_READY_STATUS
         except (SQLAlchemyError, OSError) as exc:
-            logger.warning("Readiness check failed: %s", exc)
+            logger.warning("Readiness check failed: %s", type(exc).__name__)
             return False

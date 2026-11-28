@@ -18,9 +18,13 @@ class ErrorCode(StrEnum):
     INVALID_IDEMPOTENCY_KEY = "invalid_idempotency_key"
     INVALID_QUERY = "invalid_query"
     LISTING_NOT_FOUND = "listing_not_found"
+    IDEMPOTENCY_CONFLICT = "idempotency_conflict"
     PAYLOAD_TOO_LARGE = "payload_too_large"
+    UNKNOWN_SELLER = "unknown_seller"
+    UNKNOWN_CATEGORY = "unknown_category"
     NOT_FOUND = "not_found"
     METHOD_NOT_ALLOWED = "method_not_allowed"
+    SERVICE_UNAVAILABLE = "service_unavailable"
     INTERNAL_ERROR = "internal_error"
 
 
@@ -85,6 +89,46 @@ class PayloadTooLargeError(ApiError):
     status_code = status.HTTP_413_CONTENT_TOO_LARGE
     code = ErrorCode.PAYLOAD_TOO_LARGE
     default_message = "Request body exceeds maximum allowed size."
+
+
+class IdempotencyConflictApiError(ApiError):
+    """HTTP 409 error when an Idempotency-Key is reused with a different payload."""
+
+    status_code = status.HTTP_409_CONFLICT
+    code = ErrorCode.IDEMPOTENCY_CONFLICT
+    default_message = "Idempotency-Key was already used with a different request payload."
+
+
+class UnknownSellerApiError(ApiError):
+    """HTTP 422 error when the referenced seller_id does not exist."""
+
+    status_code = 422
+    code = ErrorCode.UNKNOWN_SELLER
+    default_message = "Referenced seller does not exist."
+
+
+class UnknownCategoryApiError(ApiError):
+    """HTTP 422 error when the referenced category_id does not exist."""
+
+    status_code = 422
+    code = ErrorCode.UNKNOWN_CATEGORY
+    default_message = "Referenced category does not exist."
+
+
+class ServiceUnavailableApiError(ApiError):
+    """HTTP 503 error when the database is temporarily unavailable."""
+
+    status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+    code = ErrorCode.SERVICE_UNAVAILABLE
+    default_message = "Service temporarily unavailable."
+
+
+class InternalServerApiError(ApiError):
+    """HTTP 500 error for unexpected internal failures without leaking details."""
+
+    status_code = status.HTTP_500_INTERNAL_SERVER_ERROR
+    code = ErrorCode.INTERNAL_ERROR
+    default_message = "Internal server error."
 
 
 def error_json_response(

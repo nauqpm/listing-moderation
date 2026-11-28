@@ -1,6 +1,9 @@
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from typing import Protocol
+from uuid import UUID
 
+from listing_moderation.domain.listings import ListingStatus
 from listing_moderation.domain.reference_data import SeedDataset
 
 
@@ -12,6 +15,23 @@ class BootstrapSummary:
     categories_upserted: int
     banned_keywords_upserted: int
     seed_checksum: str
+
+
+@dataclass(frozen=True, slots=True)
+class AcceptedListing:
+    """Minimal committed listing acknowledgement returned from persistence."""
+
+    id: UUID
+    status: ListingStatus
+
+
+@dataclass(frozen=True, slots=True)
+class IdempotencyLookupResult:
+    """Outcome of a database-side idempotency lookup and JSONB equality check."""
+
+    listing_id: UUID
+    status: ListingStatus
+    payload_matches: bool
 
 
 class SeedLoader(Protocol):
@@ -33,3 +53,45 @@ class ReadinessChecker(Protocol):
 
     def is_ready(self) -> bool:
         """Return True only when the database is reachable and bootstrap has succeeded."""
+
+
+class ListingSubmissionTransaction(Protocol):
+    """Database operations executed within a caller-owned submission transaction."""
+
+    def validate_jsonb_representability(self, raw_json: str) -> None:
+        """Validate that raw_json is representable as a PostgreSQL JSONB object."""
+
+    def find_idempotency_match(
+        self,
+        *,
+        idempotency_key: str,
+        raw_json: str,
+    ) -> IdempotencyLookupResult | None:
+        """Look up a committed idempotency key and compare payloads inside PostgreSQL."""
+
+    def seller_exists(self, seller_id: str) -> bool:
+        """Return True if seller_id exists in the sellers reference table."""
+
+    def category_exists(self, category_id: str) -> bool:
+        """Return True if category_id exists in the categories reference table."""
+
+    def try_insert_pending_listing(
+        self,
+        *,
+        listing_id: UUID,
+        seller_id: str,
+        category_id: str,
+        title: str,
+        description: str,
+        price_vnd: int,
+        idempotency_key: str | None,
+        raw_json: str | None,
+    ) -> AcceptedListing | None:
+        """Attempt to insert a new pending listing; return None on idempotency_key conflict."""
+
+
+class ListingSubmissionUnitOfWork(Protocol):
+    """Transaction boundary factory for listing submission use cases."""
+
+    def transaction(self) -> AbstractContextManager[ListingSubmissionTransaction]:
+        """Open a READ COMMITTED transaction, committing on clean exit and rolling back on error."""

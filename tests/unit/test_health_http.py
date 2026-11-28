@@ -54,20 +54,19 @@ def test_readyz_returns_503_when_not_ready() -> None:
 
 
 @pytest.mark.parametrize(
-    ("method", "path"),
+    ("method", "path", "expected_status"),
     [
-        ("POST", "/v1/listings"),
-        ("GET", "/v1/listings"),
-        ("GET", "/v1/listings/listing-1"),
-        ("POST", "/v1/listings/listing-1/decision"),
+        ("GET", "/v1/listings", 405),
+        ("GET", "/v1/listings/listing-1", 404),
+        ("POST", "/v1/listings/listing-1/decision", 404),
     ],
 )
 def test_unimplemented_business_endpoints_are_not_stubbed_as_success(
-    method: str, path: str
+    method: str, path: str, expected_status: int
 ) -> None:
     app = create_app(health_service=HealthService(_StubReadinessChecker(ready=True)))
 
     with TestClient(app) as client:
         response = client.request(method, path)
 
-    assert response.status_code == 404
+    assert response.status_code == expected_status

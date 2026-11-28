@@ -5,10 +5,15 @@ from fastapi import FastAPI
 from sqlalchemy import Engine
 
 from listing_moderation.adapters.inbound.http.errors import register_exception_handlers
+from listing_moderation.adapters.inbound.http.listing_routes import router as listings_router
 from listing_moderation.adapters.inbound.http.routes import router as health_router
 from listing_moderation.adapters.outbound.postgres.engine import create_db_engine
+from listing_moderation.adapters.outbound.postgres.listings import (
+    PostgresListingSubmissionUnitOfWork,
+)
 from listing_moderation.adapters.outbound.postgres.repositories import PostgresReadinessChecker
 from listing_moderation.application.health import HealthService
+from listing_moderation.application.submissions import ListingSubmissionService
 from listing_moderation.config import Settings, load_settings
 
 
@@ -16,6 +21,7 @@ def create_app(
     settings: Settings | None = None,
     *,
     health_service: HealthService | None = None,
+    submission_service: ListingSubmissionService | None = None,
 ) -> FastAPI:
     """Build the FastAPI application with explicit dependency wiring."""
     engine: Engine | None = None
@@ -24,6 +30,12 @@ def create_app(
         engine = create_db_engine(
             resolved.database_url,
             connect_timeout_seconds=resolved.db_connect_timeout_seconds,
+            pool_size=resolved.db_pool_size,
+            max_overflow=resolved.db_max_overflow,
+            pool_timeout_seconds=resolved.db_pool_timeout_seconds,
+            lock_timeout_ms=resolved.db_lock_timeout_ms,
+            statement_timeout_ms=resolved.db_statement_timeout_ms,
+            idle_in_transaction_timeout_ms=resolved.db_idle_in_transaction_timeout_ms,
         )
         readiness_checker = PostgresReadinessChecker(
             engine,
@@ -32,6 +44,15 @@ def create_app(
         wired_health = HealthService(readiness_checker)
     else:
         wired_health = health_service
+
+    if submission_service is not None:
+        wired_submission: ListingSubmissionService | None = submission_service
+    elif engine is not None:
+        wired_submission = ListingSubmissionService(
+            PostgresListingSubmissionUnitOfWork(engine)
+        )
+    else:
+        wired_submission = None
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -47,6 +68,8 @@ def create_app(
         lifespan=lifespan,
     )
     app.state.health_service = wired_health
+    app.state.submission_service = wired_submission
     register_exception_handlers(app)
     app.include_router(health_router)
+    app.include_router(listings_router)
     return app

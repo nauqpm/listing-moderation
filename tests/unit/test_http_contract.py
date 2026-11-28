@@ -565,14 +565,18 @@ def test_production_app_preserves_health_and_leaves_business_routes_unimplemente
         assert client.get("/readyz").status_code == 200
         assert client.get("/readyz").json() == {"status": "ok"}
 
-        for method, path in (
-            ("POST", "/v1/listings"),
-            ("GET", "/v1/listings"),
-            ("GET", "/v1/listings/550e8400-e29b-41d4-a716-446655440000"),
-            ("POST", "/v1/listings/550e8400-e29b-41d4-a716-446655440000/decision"),
+        for method, path, expected_status, expected_code in (
+            ("GET", "/v1/listings", 405, "method_not_allowed"),
+            ("GET", "/v1/listings/550e8400-e29b-41d4-a716-446655440000", 404, "not_found"),
+            (
+                "POST",
+                "/v1/listings/550e8400-e29b-41d4-a716-446655440000/decision",
+                404,
+                "not_found",
+            ),
         ):
             resp = client.request(method, path)
-            _assert_error_envelope(resp, status_code=404, code="not_found")
+            _assert_error_envelope(resp, status_code=expected_status, code=expected_code)
 
     unready_app = create_app(health_service=HealthService(_StubReadinessChecker(ready=False)))
     with TestClient(unready_app) as client:
