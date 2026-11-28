@@ -19,9 +19,10 @@ This is the planned Gemini workflow. The work recorded at the M1.1 baseline was 
 
 ## Verification record
 
-- Repository inspection confirmed commit `a696681`, the FastAPI health routes, the PostgreSQL/Alembic bootstrap, tests covering atomic seed upsert, and 16 test function definitions. This was a source inspection. Parameterized cases can make the collected total higher.
-- The earlier M1.1 report recorded 33 tests and a cold listener startup of approximately 83 seconds. The original run output was unavailable during this documentation review. Full cold HTTP readiness still needs its own evidence.
-- The earlier report attributed a bootstrap race fix to switching the PostgreSQL health check to TCP. The checked-in Compose configuration confirms the explicit TCP probe. The original race logs were unavailable during this review.
+- M1.1: the user's WSL logs contained `FATAL database moderation does not exist`, while PostgreSQL was declared healthy before `CREATE DATABASE` completed. Codex identified this as a likely temporary Unix-socket healthcheck race. Codex reported changing both Compose healthchecks to TCP using `-h 127.0.0.1 -p 5432`, and reported `33/33` tests passing in `1.49s` with exit code 0. These are historical reported results.
+- M1.1: the user personally ran `make test` and `make run`, verified both health curls returned 200, and cleaned up with `Clean`. This is a historical user-run report, not a verification performed in this documentation task.
+- M1.2: a PostgreSQL 17 integration test exposed SQLAlchemy's default `JSONB()` binding of Python `None` as JSON `null` (`Jsonb(None)`) rather than SQL `NULL`, which `ck_listings_automated_result_consistency` immediately rejected. Setting `JSONB(none_as_null=True)` on `submission_payload`, `automated_reasons`, and `human_reasons` in `src/listing_moderation/adapters/outbound/postgres/schema.py` fixed SQL `NULL` binding while keeping explicit JSON `'null'::jsonb` rejected by PostgreSQL CHECK constraints.
+- M1.2 (A11 finalization): updated uncommitted Alembic revision `20260101_0002` and SQLAlchemy metadata to enforce the nine valid lifecycle states (atomic human approval and publication `needs_human -> published`, rejecting `auto_approved` with `automated_outcome='escalated'` and `human_outcome='approved'`). Verified in WSL Ubuntu via `make test` (`123 passed, 1 warning in 15.23s`, including `alembic.autogenerate.compare_metadata` returning zero drift), `make lint` (`All checks passed!`), and `PORT=18080 make run` (`200 {"status":"ok"}` on `/livez` and `/readyz`, `alembic_version = 20260101_0002`, zero leftover containers or volumes after `SIGTERM` teardown; warm Docker cache, not a cold-start measurement).
 
 ## Reflection to complete before submission
 

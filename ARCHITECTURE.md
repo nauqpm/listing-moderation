@@ -9,7 +9,7 @@ A submission commits a pending listing and returns immediately. PostgreSQL holds
 | Bootstrap | Validate the seed, run Alembic, then atomically upsert reference data and write the readiness marker | Implemented |
 | API | FastAPI transport for health, submission, reads, and human decisions | Health implemented. Listing endpoints designed. |
 | Worker | Evaluate pending listings, publish approvals, and expire eligible listings | Designed |
-| PostgreSQL 17 | Persist reference data and listing state and arbitrate concurrent writes | Reference schema implemented. Listing schema designed. |
+| PostgreSQL 17 | Persist reference data and listing state and arbitrate concurrent writes | Reference schema (`20260101_0001`) and 26-column listing schema (`20260101_0002`) implemented. |
 
 The service runs on Python 3.12 with synchronous SQLAlchemy Core and psycopg 3. Inbound HTTP and worker adapters call application use cases. Application code owns listing transaction boundaries. PostgreSQL adapters execute queries and acquire locks. Policy functions take explicit inputs and return deterministic results. Duplicate arbitration supplies a database-backed fact to the decision.
 
@@ -19,8 +19,8 @@ The service runs on Python 3.12 with synchronous SQLAlchemy Core and psycopg 3. 
 | --- | --- |
 | Submit | Commit a new `pending` listing and return 202. An exact replay returns 200 with the current status. |
 | Automated moderation | A guarded write moves `pending` to `auto_rejected`, `needs_human`, or `auto_approved`. |
-| Human decision | Resolve only `needs_human`. Rejection yields `rejected`. Approval must pass duplicate arbitration before it can enter publication. Concurrent or repeated decisions return 409. |
-| Publish | Attempt publication immediately after approval in a separate transaction. The worker recovers committed approvals awaiting publication. |
+| Human decision | Resolve only `needs_human`. Approval passes duplicate arbitration and atomically writes `human_outcome='approved'` with `status='published'`; rejection writes `human_outcome='rejected'` with `status='rejected'`. Concurrent or repeated decisions return 409. |
+| Publish | Automated approval uses `pending -> auto_approved`, then a separate guarded immediate-publication transaction. The worker recovers committed automated approvals awaiting publication. |
 | Expire | With TTL enabled, advance eligible `published` listings to `expired` using database time. |
 
 The API supports submission, lookup by ID, filtered listing, and human decisions under `/v1/listings`. The automated and human results are retained separately on the listing. The public human result includes moderator ID and note. Structured reasons carry the applicable `DEFAULT` or `HUMAN` marker. Drafts and authentication are outside scope.
@@ -37,13 +37,69 @@ Accept UTF-8 JSON within 1 MiB and depth 64. Reject duplicate object keys, NUL, 
 2. If R1 clears, run R3. Compare exact seller, category, and price, plus title and description normalized with NFC, lowercase, NFC again, and collapsed whitespace. Search active `auto_approved` and `published` rows.
 3. If R3 clears, R4 trust >= 80 approves directly. Otherwise evaluate both R2 and R5 for escalation, using exact integer inequalities for R2.
 
-An approval transaction locks the target listing first, then the seller row with `FOR NO KEY UPDATE` under READ COMMITTED. The duplicate query runs after the seller lock and uses a fresh snapshot without `SKIP LOCKED`. The first committed approval wins. A human approval that finds a duplicate returns 409 and leaves the listing unchanged. Publication preserves active membership. Expiry can remove it.
+Approval and expiry transactions use READ COMMITTED and lock the target listing first, then the seller row with `FOR NO KEY UPDATE`; every R3 check, including escalation, follows this order. The duplicate query runs after the seller lock as a fresh ordinary `SELECT`, excludes the target itself, considers active `auto_approved` and `published` rows, and uses neither candidate row locks nor `SKIP LOCKED`. The first successful active transition commit wins: an automated loser is rejected by R3, while a human loser returns 409 and leaves the listing unchanged. Worker seller locks use `NOWAIT` with a short 100–300 ms defer and do not consume the failure budget; human approval uses bounded blocking. Human rejection does not require the seller lock. Publication does not change active membership; expiry can remove it.
 
-The proposed 26-column listing model embeds the data needed for these transitions. It excludes separate jobs and history tables, a persisted duplicate fingerprint, and a fixed `expires_at`.
+The accepted A11 design makes human approval and publication one atomic database transaction: `needs_human -> published` with the human result, while human rejection is `needs_human -> rejected`. Automated approval remains `pending -> auto_approved` followed by a separate guarded immediate-publish transaction that writes its phase result and status atomically; recovery handles a committed approval whose publication transaction did not complete. A nullable unique idempotency key arbitrates simultaneous submissions; replay behavior remains future work. There is no independent database unique constraint for active identity, so the cross-row guarantee holds only when every application write path follows this protocol; arbitrary SQL is not protected. Lock contention can reduce throughput and there is no unconditional liveness guarantee. Restart guarantees are limited to the session volume; teardown loses the volume, and evaluation or external effects are not exactly-once.
+
+The implemented 26-column `listings` schema embeds the data needed for these transitions. It excludes redundant current-decision columns, separate jobs and history tables, a persisted duplicate fingerprint, and a fixed `expires_at`.
+
+## Listing persistence model (M1.2)
+
+Implemented in Alembic revision `20260101_0002` (parent `20260101_0001`) and mirrored in SQLAlchemy Core (`src/listing_moderation/adapters/outbound/postgres/schema.py`), with pure domain types and text normalization in `src/listing_moderation/domain/listings.py` and caller-owned connection helpers in `src/listing_moderation/adapters/outbound/postgres/listings.py`.
+
+### Schema and column groups (26 columns)
+
+| Group | Columns |
+| --- | --- |
+| Listing core (8) | `id UUID PRIMARY KEY` (app-generated), `seller_id TEXT NOT NULL` (`FK -> sellers.id ON DELETE RESTRICT`), `category_id TEXT NOT NULL` (`FK -> categories.id ON DELETE RESTRICT`), `title TEXT NOT NULL`, `description TEXT NOT NULL`, `price_vnd BIGINT NOT NULL`, `status TEXT NOT NULL DEFAULT 'pending'`, `created_at TIMESTAMPTZ NOT NULL DEFAULT now()` |
+| Idempotency (2) | `idempotency_key VARCHAR(128) COLLATE "C"` (nullable, globally unique), `submission_payload JSONB` (nullable) |
+| Duplicate identity (2) | `normalized_title TEXT COLLATE "C" NOT NULL`, `normalized_description TEXT COLLATE "C" NOT NULL` |
+| Automated result (3) | `automated_outcome TEXT`, `automated_reasons JSONB`, `automated_decided_at TIMESTAMPTZ` (all nullable) |
+| Human result (3) | `human_outcome TEXT`, `human_reasons JSONB`, `human_decided_at TIMESTAMPTZ` (all nullable) |
+| Lifecycle (2) | `published_at TIMESTAMPTZ`, `expired_at TIMESTAMPTZ` (both nullable) |
+| Retry metadata (6) | `failure_count INTEGER NOT NULL DEFAULT 0`, `next_attempt_at TIMESTAMPTZ`, `last_error_code TEXT`, `last_failed_at TIMESTAMPTZ`, `processing_blocked_at TIMESTAMPTZ`, `retry_generation BIGINT NOT NULL DEFAULT 0` |
+
+Current decision and `decided_at` are derived from the human result when present, falling back to the automated result (`ListingRecord.current_*`). Human moderator ID and optional note are carried inside structured `human_reasons` details. SQLAlchemy `JSONB(none_as_null=True)` ensures Python `None` binds as SQL `NULL` rather than JSON `null`.
+
+### Constraints, lifecycle matrix, and 3VL safety
+
+- **Keys and references:** `pk_listings`, `fk_listings_seller_id` (`ON DELETE RESTRICT`), `fk_listings_category_id` (`ON DELETE RESTRICT`), and `uq_listings_idempotency_key` (standard PostgreSQL `NULLS DISTINCT`, permitting multiple SQL `NULL` keys). Active-identity uniqueness is intentionally excluded from the schema so application transactions own cross-row duplicate arbitration.
+- **Value bounds:** `ck_listings_title_length` (`char_length(title)` in `1..200`, admitting whitespace-only titles), `ck_listings_description_length` (`0..5000`), `ck_listings_price_nonnegative` (`price_vnd >= 0`; signed int64 upper bound enforced by PostgreSQL `BIGINT`), `ck_listings_failure_count_nonnegative`, and `ck_listings_retry_generation_nonnegative`.
+- **Container and phase consistency:** `ck_listings_status_valid`, `ck_listings_idempotency_consistency` (key and payload both SQL `NULL`, or non-empty key with `jsonb_typeof(submission_payload) = 'object'`), `ck_listings_automated_result_consistency` (all three `NULL`, or outcome in `('approved', 'rejected', 'escalated')` with JSON array reasons and timestamp), and `ck_listings_human_result_consistency` (all three `NULL`, or outcome in `('approved', 'rejected')` with JSON array reasons and timestamp). JSON `null` is distinct from SQL `NULL` and rejected for payload and reasons.
+- **Lifecycle matrix (`ck_listings_lifecycle_matrix`):** Enforces all nine valid stored combinations of `(status, automated_outcome, human_outcome, published_at, expired_at)` in both Alembic revision `20260101_0002` and SQLAlchemy Core metadata using explicit `IS NULL` / `IS NOT NULL` predicates wrapped in `(...) IS TRUE` so SQL three-valued logic (`UNKNOWN`) cannot admit invalid rows:
+  - `pending`: both outcomes and lifecycle timestamps `NULL`.
+  - `auto_approved`: automated approval awaiting publication (`automated_outcome='approved'`, `human_outcome IS NULL`), with `published_at` and `expired_at` `NULL`; it counts as active for R3 and is eligible for worker publication recovery.
+  - `auto_rejected`: `automated_outcome='rejected'`, `human_outcome`, `published_at`, `expired_at` all `NULL`.
+  - `needs_human`: `automated_outcome='escalated'`, `human_outcome`, `published_at`, `expired_at` all `NULL`.
+  - `published`: automated approval with `automated_outcome='approved'`, `human_outcome IS NULL`, or human approval with `automated_outcome='escalated'`, `human_outcome='approved'`; `published_at` is present and `expired_at` is `NULL`.
+  - `rejected`: `automated_outcome='escalated'`, `human_outcome='rejected'`, `published_at` and `expired_at` `NULL`.
+  - `expired`: either an automated approval (`automated_outcome='approved'`, `human_outcome IS NULL`) or a human approval after escalation (`automated_outcome='escalated'`, `human_outcome='approved'`), with both `published_at` and `expired_at` present.
+  - The human approval path is published atomically and therefore has no separate publication-recovery window. `openapi.yaml` is unchanged.
+
+### Normalization and PostgreSQL collations
+
+- `normalize_duplicate_text` applies `NFC -> Unicode .lower() -> NFC`, then collapses Unicode whitespace to single ASCII spaces and trims edges. Punctuation, accents, and original `title`/`description` are preserved; NFKC, casefolding, accent stripping, and fuzzy matching are excluded.
+- On `postgres:17-alpine`, the database default collation is `en_US.utf8` (`libc`, deterministic), inherited by `sellers.id` and `categories.id`. Keeping `listings.seller_id` and `listings.category_id` on the default collation avoids PostgreSQL `indeterminate_collation` errors when joining against `sellers` and `categories` while preserving deterministic, case-sensitive equality. `idempotency_key`, `normalized_title`, and `normalized_description` use explicit `COLLATE "C"` for locale-independent, byte-exact comparison and uniqueness.
+
+### Index rationale
+
+All partial-index predicates are immutable; time-dependent eligibility (`next_attempt_at <= now()`, `published_at <= now() - ttl`) stays in the query. Long `normalized_description` values are not indexed directly.
+
+| Index | Columns / Order | Partial Predicate | Supported Query Shape |
+| --- | --- | --- | --- |
+| `ix_listings_created_at_id_desc` | `(created_at DESC, id DESC)` | None | Unfiltered newest-first reads (`GET /v1/listings`). |
+| `ix_listings_seller_created_at_id_desc` | `(seller_id, created_at DESC, id DESC)` | None | Seller-filtered newest-first reads (`?seller_id=...`) and `sellers` FK checks. |
+| `ix_listings_status_created_at_id_desc` | `(status, created_at DESC, id DESC)` | None | Status-filtered newest-first reads (`?status=...`). |
+| `ix_listings_active_duplicate_candidates` | `(seller_id, category_id, price_vnd)` | `WHERE status IN ('auto_approved', 'published')` | R3 active duplicate candidate narrowing before comparing `normalized_title` and `normalized_description`. |
+| `ix_listings_pending_work` | `(next_attempt_at ASC NULLS FIRST, created_at ASC, id ASC)` | `WHERE status = 'pending' AND processing_blocked_at IS NULL` | Pending moderation claim: excludes blocked rows; fresh rows (`next_attempt_at IS NULL`) are immediately eligible and scanned first (`NULLS FIRST`), followed by due retries (`next_attempt_at <= now()`). |
+| `ix_listings_publish_recovery` | `(created_at ASC, id ASC)` | `WHERE status = 'auto_approved'` | Publication recovery for automated approvals stored as `auto_approved`, in stable oldest-first `(created_at ASC, id ASC)` scan order. |
+| `ix_listings_expiry_candidates` | `(published_at ASC, id ASC)` | `WHERE status = 'published'` | Expiry candidate scan for `published_at <= now() - :ttl` in oldest-published-first `(published_at ASC, id ASC)` order. |
+
+**Deferred indexes:** Indexes for blocked-work operator inspection (`processing_blocked_at IS NOT NULL`) and any alternative publish-recovery ordering (such as decision timestamp or publish-specific backoff) are deferred until the worker and operator milestones choose those policies.
 
 ## Worker behavior under load and failure
 
-Run two workers by default. Each cycle takes at most one item from each pass in order: publish recovery, pending moderation, expiry. Workers claim target rows with `SKIP LOCKED`. Seller locks use `FOR NO KEY UPDATE NOWAIT`, with 100–300 ms deferral on contention. Human decisions use bounded blocking. Expiry uses the same worker locking protocol.
+Run two workers by default. Each cycle takes at most one item from each pass in order: publish recovery, pending moderation, expiry. Workers claim target rows with `SKIP LOCKED`; this is for work-item claiming, never for R3 duplicate checks. Seller locks use `FOR NO KEY UPDATE NOWAIT`, with 100–300 ms deferral on contention and no failure-budget charge. Human approval uses bounded blocking; human rejection does not need a seller lock. Expiry uses the same target-then-seller lock order. These are planned guarantees until worker and endpoint implementations are verified.
 
 State changes are atomic and conditional. Roll back an unsuccessful evaluation before recording an eligible failure in a separate transaction. Guard the failure write by expected status and proposed `retry_generation`, and increment the counter atomically. Cap eligible failures at five per listing. Lock contention, deadlocks, and database errors leave that budget untouched. Provide internal inspection and guarded requeue for exhausted work.
 
@@ -53,6 +109,6 @@ Poll every 200 ms. Retry backoff starts at 1 s and caps at 30 s, with a 30 s glo
 
 Each `make run` has its own Compose project and volume. Data survives within the session and normal shutdown removes the volume. `make test` provisions separate dependencies. Bootstrap runs before the API. Seed values are authoritative per key, upserted together with the readiness marker, and unrelated rows survive. Run bootstrap as a dedicated startup task.
 
-`/livez` reports that the API can answer. `/readyz` checks PostgreSQL and the bootstrap marker. Worker diagnostics are independent of API readiness. The verified baseline `a696681` includes the bootstrap role, reference tables, and health probes. The approximately 83-second listener timing is reported history. Full cold HTTP startup still needs verification.
+`/livez` reports that the API can answer. `/readyz` checks PostgreSQL and the bootstrap marker. Worker diagnostics are independent of API readiness. The baseline (`a696681`, `4aebbf7`) shipped bootstrap, reference tables, and health probes; M1.2 adds the 26-column `listings` migration (`20260101_0002`), SQLAlchemy Core metadata, duplicate normalization, and PostgreSQL 17 persistence tests. The approximately 83-second listener timing from M1.1 remains reported history; full cold HTTP startup still needs its own cold-cache measurement.
 
 Keep this as the system design across milestones. Update the affected sections with code and test evidence as they ship. See [assumptions](ASSUMPTIONS.md), [the API contract](openapi.yaml), and [the submission notes](AI-NOTES.md).

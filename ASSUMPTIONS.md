@@ -26,7 +26,7 @@ This log records exercise ambiguities, the decisions I made, and their consequen
 
 **Ambiguity:** §2 says “another active listing that is the same as this one” without defining active or same.
 
-**Decision:** Planned. Match seller, category, exact integer price, and title/description normalized using NFC, lowercase, NFC again, and collapsed whitespace. Active means auto_approved or published. Exclude the candidate itself.
+**Decision:** Implemented in persistence (M1.2); planned for R3 evaluation. Match seller, category, exact integer price, and title/description normalized using NFC, Unicode lowercase, NFC again, and collapsed Unicode whitespace (`normalize_duplicate_text` and `DuplicateIdentity` in `domain/listings.py`). `normalized_title` and `normalized_description` use `COLLATE "C"`, while `seller_id` and `category_id` retain the deterministic default collation matching `sellers.id` and `categories.id`. Active means `auto_approved` or `published`, indexed via `ix_listings_active_duplicate_candidates` (`WHERE status IN ('auto_approved', 'published')`) without schema-level uniqueness so application transactions arbitrate duplicates and exclude the candidate itself.
 
 **Rationale:** This catches formatting variants and protects approved inventory during publication. Product examples of edits that should count as the same listing would guide wider matching.
 
@@ -66,7 +66,7 @@ This log records exercise ambiguities, the decisions I made, and their consequen
 
 **Ambiguity:** §2 says “two requests ... with the same key must produce exactly one listing.” OpenAPI distinguishes a replay from reuse with a different body but leaves key scope and equality open.
 
-**Decision:** Planned. Use an optional global case-sensitive Idempotency-Key, uniquely reserved on commit for the lifetime of the listing. Compare the full parsed request as JSONB, including unknown fields, and retain it only for keyed requests. Equal replay returns 200 with current status. A different body returns 409. An unkeyed request can create a new listing.
+**Decision:** Implemented in persistence (M1.2); planned for HTTP submission/replay. `listings` stores an optional global, case-sensitive `idempotency_key` (`VARCHAR(128) COLLATE "C"`, uniquely constrained with PostgreSQL `NULLS DISTINCT` so multiple SQL `NULL` rows are allowed) paired with `submission_payload` (`JSONB`, required to be a JSON object iff the key is present via `ck_listings_idempotency_consistency`). PostgreSQL JSONB equality (key-order insensitive, array-order sensitive, type-distinct, large-integer exact when avoiding float conversion, and `1 == 1.0`) is verified against PostgreSQL 17. Replay status `200`, conflict `409`, and lexical-integer HTTP validation remain planned.
 
 **Rationale:** Global uniqueness fits the API without caller authentication. JSON equality tolerates formatting changes and detects altered extension data. Separate tenant identities or a defined replay window would justify a different scope.
 
@@ -86,7 +86,7 @@ This log records exercise ambiguities, the decisions I made, and their consequen
 
 **Ambiguity:** §2 defers HTTP behavior to OpenAPI. The list endpoint orders by newest first without specifying how equal timestamps are ordered.
 
-**Decision:** Planned. Validate the supported query filters and limit. Order by creation time descending with a deterministic ID tie-breaker.
+**Decision:** Implemented in persistence indexes (M1.2); planned for HTTP endpoint. Supporting indexes cover `(created_at DESC, id DESC)`, `(seller_id, created_at DESC, id DESC)`, and `(status, created_at DESC, id DESC)` for deterministic newest-first ordering with `id` tie-breaking. Query filter and limit validation remain planned for the HTTP layer.
 
 **Rationale:** Stable ordering avoids arbitrary changes for equally recent rows. A cursor-pagination requirement would make the tie-breaker part of the cursor design.
 
@@ -96,7 +96,7 @@ This log records exercise ambiguities, the decisions I made, and their consequen
 
 **Ambiguity:** §2 says a human approval after automated escalation is valid because the results are “from two different phases.” It also asks GET to report “which rules fired and why.”
 
-**Decision:** Planned. Keep one automated result and one human result on the listing. Preserve structured reasons and use the agreed DEFAULT/HUMAN markers. Expose moderator ID and note in the public human result as compatible additions to the response contract.
+**Decision:** Implemented in persistence (M1.2); planned for HTTP projection. `listings` stores automated (`automated_outcome`, `automated_reasons`, `automated_decided_at`) and human (`human_outcome`, `human_reasons`, `human_decided_at`) results separately with all-or-nothing phase checks (`ck_listings_automated_result_consistency`, `ck_listings_human_result_consistency`) requiring JSON arrays for reasons. `ListingRecord` derives current decision and `decided_at` from the human result when present, else automated. Moderator ID and optional note belong inside structured `human_reasons` details; public HTTP exposure and `DEFAULT`/`HUMAN` reason generation remain planned.
 
 **Rationale:** Readers can see why the listing escalated and how it was resolved. A privacy or access-control requirement would change which metadata is public.
 
@@ -106,17 +106,17 @@ This log records exercise ambiguities, the decisions I made, and their consequen
 
 **Ambiguity:** §2 labels the committed human approval result “published” and also says “Publication after approval and expiry are lifecycle changes.” It leaves the failure window between those actions unclear.
 
-**Decision:** Planned. Commit the moderation result and its corresponding stored state consistently. Attempt publication immediately in a separate transaction, and recover committed unpublished approvals through the worker. A successful human approval response must represent the actual committed state and honor the published outcome defined by the brief. The precise HTTP treatment of a commit followed by failed publication remains a design question to settle before implementing the endpoint.
+**Decision:** Closed (persistence implemented in M1.2; human-decision and worker write paths planned). Human approval and publication are one atomic database transaction: `needs_human -> published` with the human result (`human_outcome='approved'`, `human_reasons`, `human_decided_at`, and `published_at` committed together). Human rejection is `needs_human -> rejected`. Automated approval alone uses `pending -> auto_approved` with `automated_outcome='approved'` and no human result, followed by a separate guarded immediate-publication transaction with worker recovery via `ix_listings_publish_recovery`. Alembic revision `20260101_0002` and SQLAlchemy metadata enforce all nine valid lifecycle snapshots in `ck_listings_lifecycle_matrix` and reject `auto_approved` with `automated_outcome='escalated'` and `human_outcome='approved'`. The nullable unique idempotency key arbitrates simultaneous submissions; replay logic is future work. `openapi.yaml` is unchanged.
 
-**Rationale:** Independent transactions retain an approval if publication fails, and make recovery possible. An explicit requirement for synchronous atomic visibility would favor combining the writes for human approval.
+**Rationale:** The brief requires the human result to be published. Making those writes atomic avoids a misleading human-approval response and removes the human publication failure window, while retaining recovery for automated approvals whose separate publication transaction fails.
 
-**Cost of being wrong:** Separate commits create a window where approval is durable and the listing is not yet visible. A success response that invents a published state would mislead clients, and retries must not apply a second human result.
+**Cost of being wrong:** Atomic human publication can increase lock duration and contention. The cross-row active-identity guarantee remains conditional on every application write path obeying the lock protocol; arbitrary SQL is not covered. There is no unconditional liveness guarantee, no exactly-once evaluation or external-effect guarantee, and restart durability ends with the session volume teardown.
 
 ## A12 — Expiry interpretation
 
 **Ambiguity:** §2 shows “published → expired” without setting a duration, enabling policy, or clock.
 
-**Decision:** Planned. Expiry applies by status using database time. Dynamic TTL is disabled by default and changes require a coordinated restart. Avoid a fixed expires_at column.
+**Decision:** Implemented in persistence (M1.2); planned for worker execution. `listings` stores `published_at` and `expired_at` without a fixed `expires_at` column, enforces presence by status in `ck_listings_lifecycle_matrix`, and indexes `ix_listings_expiry_candidates` (`(published_at ASC, id ASC) WHERE status = 'published'`) so future expiry queries compare `published_at` against PostgreSQL database time. Dynamic TTL remains disabled by default and worker execution is planned.
 
 **Rationale:** A single clock and shared configuration prevent workers from disagreeing on eligibility. A product retention SLA or grandfathering requirement could justify fixed per-listing deadlines.
 
@@ -126,7 +126,7 @@ This log records exercise ambiguities, the decisions I made, and their consequen
 
 **Ambiguity:** §3.2 makes durability across process restart optional and asks for the supported “storage/worker topology.”
 
-**Decision:** Implemented foundation and planned listing behavior. Use one PostgreSQL instance per Compose session. The listing row will carry work state and results, with no separate jobs or history tables. Committed rows survive worker restarts and API/worker restarts that retain the database volume. A fresh make run creates a fresh session and normal teardown removes the old volume.
+**Decision:** Implemented foundation and listing schema (M1.1–M1.2); planned API/worker execution. Use one PostgreSQL 17 instance per Compose session. The 26-column `listings` row carries public state, phase results, and retry metadata with no separate jobs or history tables (Alembic `20260101_0002`). Committed rows survive worker restarts and API/worker restarts that retain the database volume. A fresh `make run` creates a fresh session and normal teardown removes the old volume.
 
 **Rationale:** One database can arbitrate claims and commit results without coordinating a separate queue. Session isolation provides reproducible runs. Production retention and independent queue scaling would change this design.
 
@@ -146,7 +146,7 @@ This log records exercise ambiguities, the decisions I made, and their consequen
 
 **Ambiguity:** §2 says an attempt that fails before commit “may be retried” and asks how incomplete evaluation is retried or brought to an operator. It does not define a budget.
 
-**Decision:** Planned. Roll back failed evaluation first, then atomically count eligible failures in a separate transaction guarded by expected status and proposed retry_generation. Cap eligible failures at five. Exclude lock contention, deadlocks, and database errors. Provide internal inspection and guarded requeue.
+**Decision:** Retry metadata schema implemented (M1.2); worker failure handling and operator recovery planned. `listings` stores `failure_count`, `next_attempt_at`, `last_error_code`, `last_failed_at`, `processing_blocked_at`, and `retry_generation` (reserved for stale-write guards after requeue) with nonnegative counter checks and `ix_listings_pending_work` (`(next_attempt_at ASC NULLS FIRST, created_at ASC, id ASC) WHERE status = 'pending' AND processing_blocked_at IS NULL`). Rolling back failed evaluation before recording eligible failures in a separate guarded transaction (capped at five, excluding lock/deadlock/DB errors) and operator inspection/requeue commands remain planned.
 
 **Rationale:** Separate recording preserves complete rollback and lets it verify freshness. I replaced the savepoint proposal for that reason. Production failure patterns and on-call expectations would inform the budget.
 
