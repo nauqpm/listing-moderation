@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from sqlalchemy import Engine
 
+from listing_moderation.adapters.inbound.http.errors import register_exception_handlers
 from listing_moderation.adapters.inbound.http.routes import router as health_router
 from listing_moderation.adapters.outbound.postgres.engine import create_db_engine
 from listing_moderation.adapters.outbound.postgres.repositories import PostgresReadinessChecker
@@ -46,5 +47,6 @@ def create_app(
         lifespan=lifespan,
     )
     app.state.health_service = wired_health
+    register_exception_handlers(app)
     app.include_router(health_router)
     return app

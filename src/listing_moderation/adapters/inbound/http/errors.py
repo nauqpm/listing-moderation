@@ -1,0 +1,177 @@
+import logging
+from enum import StrEnum
+
+from fastapi import FastAPI, Request, status
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
+
+from listing_moderation.adapters.inbound.http.schemas import ErrorDetail, ErrorResponse
+
+logger = logging.getLogger(__name__)
+
+
+class ErrorCode(StrEnum):
+    """Canonical public HTTP error codes."""
+
+    INVALID_REQUEST = "invalid_request"
+    INVALID_IDEMPOTENCY_KEY = "invalid_idempotency_key"
+    INVALID_QUERY = "invalid_query"
+    LISTING_NOT_FOUND = "listing_not_found"
+    PAYLOAD_TOO_LARGE = "payload_too_large"
+    NOT_FOUND = "not_found"
+    METHOD_NOT_ALLOWED = "method_not_allowed"
+    INTERNAL_ERROR = "internal_error"
+
+
+class ApiError(Exception):
+    """Base exception mapped to the standard public JSON error envelope."""
+
+    status_code: int = status.HTTP_400_BAD_REQUEST
+    code: ErrorCode = ErrorCode.INVALID_REQUEST
+    default_message: str = "Invalid request."
+
+    def __init__(
+        self,
+        message: str | None = None,
+        *,
+        status_code: int | None = None,
+        code: ErrorCode | None = None,
+    ) -> None:
+        resolved_message = message if message is not None else self.default_message
+        super().__init__(resolved_message)
+        self.message = resolved_message
+        if status_code is not None:
+            self.status_code = status_code
+        if code is not None:
+            self.code = code
+
+
+class InvalidRequestError(ApiError):
+    """HTTP 400 error for malformed or invalid JSON/request payloads."""
+
+    status_code = status.HTTP_400_BAD_REQUEST
+    code = ErrorCode.INVALID_REQUEST
+    default_message = "Invalid request."
+
+
+class InvalidIdempotencyKeyError(ApiError):
+    """HTTP 400 error for invalid or repeated Idempotency-Key headers."""
+
+    status_code = status.HTTP_400_BAD_REQUEST
+    code = ErrorCode.INVALID_IDEMPOTENCY_KEY
+    default_message = "Invalid Idempotency-Key header."
+
+
+class InvalidQueryError(ApiError):
+    """HTTP 400 error for invalid or repeated listing query parameters."""
+
+    status_code = status.HTTP_400_BAD_REQUEST
+    code = ErrorCode.INVALID_QUERY
+    default_message = "Invalid query parameters."
+
+
+class ListingNotFoundError(ApiError):
+    """HTTP 404 error for missing listings or malformed listing UUID paths."""
+
+    status_code = status.HTTP_404_NOT_FOUND
+    code = ErrorCode.LISTING_NOT_FOUND
+    default_message = "Listing not found."
+
+
+class PayloadTooLargeError(ApiError):
+    """HTTP 413 error when the request body exceeds the 1 MiB transport limit."""
+
+    status_code = status.HTTP_413_CONTENT_TOO_LARGE
+    code = ErrorCode.PAYLOAD_TOO_LARGE
+    default_message = "Request body exceeds maximum allowed size."
+
+
+def error_json_response(
+    status_code: int,
+    code: ErrorCode | str,
+    message: str,
+) -> JSONResponse:
+    """Build a JSONResponse using the OpenAPI Error envelope."""
+    payload = ErrorResponse(error=ErrorDetail(code=str(code), message=message))
+    return JSONResponse(status_code=status_code, content=payload.model_dump())
+
+
+def _is_query_only_validation_error(exc: RequestValidationError) -> bool:
+    errors = exc.errors()
+    if not errors:
+        return False
+    return all(bool(err.get("loc")) and err["loc"][0] == "query" for err in errors)
+
+
+def register_exception_handlers(app: FastAPI) -> None:
+    """Attach uniform, non-leaking JSON error handlers to the FastAPI app."""
+
+    @app.exception_handler(ApiError)
+    async def _handle_api_error(_request: Request, exc: ApiError) -> JSONResponse:
+        return error_json_response(exc.status_code, exc.code, exc.message)
+
+    @app.exception_handler(RequestValidationError)
+    async def _handle_request_validation_error(
+        _request: Request,
+        exc: RequestValidationError,
+    ) -> JSONResponse:
+        if _is_query_only_validation_error(exc):
+            return error_json_response(
+                status.HTTP_400_BAD_REQUEST,
+                ErrorCode.INVALID_QUERY,
+                "Invalid query parameters.",
+            )
+        return error_json_response(
+            status.HTTP_400_BAD_REQUEST,
+            ErrorCode.INVALID_REQUEST,
+            "Invalid request.",
+        )
+
+    @app.exception_handler(StarletteHTTPException)
+    async def _handle_http_exception(
+        _request: Request,
+        exc: StarletteHTTPException,
+    ) -> JSONResponse:
+        if exc.status_code == status.HTTP_404_NOT_FOUND:
+            return error_json_response(
+                status.HTTP_404_NOT_FOUND,
+                ErrorCode.NOT_FOUND,
+                "Not found.",
+            )
+        if exc.status_code == status.HTTP_405_METHOD_NOT_ALLOWED:
+            return error_json_response(
+                status.HTTP_405_METHOD_NOT_ALLOWED,
+                ErrorCode.METHOD_NOT_ALLOWED,
+                "Method not allowed.",
+            )
+        if exc.status_code == status.HTTP_413_CONTENT_TOO_LARGE:
+            return error_json_response(
+                status.HTTP_413_CONTENT_TOO_LARGE,
+                ErrorCode.PAYLOAD_TOO_LARGE,
+                "Request body exceeds maximum allowed size.",
+            )
+        if exc.status_code >= status.HTTP_500_INTERNAL_SERVER_ERROR:
+            return error_json_response(
+                status.HTTP_500_INTERNAL_SERVER_ERROR,
+                ErrorCode.INTERNAL_ERROR,
+                "Internal server error.",
+            )
+        return error_json_response(
+            exc.status_code,
+            ErrorCode.INVALID_REQUEST,
+            "Invalid request.",
+        )
+
+    @app.exception_handler(Exception)
+    async def _handle_unexpected_exception(
+        _request: Request,
+        exc: Exception,
+    ) -> JSONResponse:
+        # Log only exception class name to avoid leaking request bodies or credentials.
+        logger.error("Unhandled HTTP exception: %s", type(exc).__name__)
+        return error_json_response(
+            status.HTTP_500_INTERNAL_SERVER_ERROR,
+            ErrorCode.INTERNAL_ERROR,
+            "Internal server error.",
+        )
