@@ -56,5 +56,21 @@ services:
       bootstrap:
         condition: service_completed_successfully
 
+  worker:
+    image: listing-moderation-app:local
+    pull_policy: never
+    command:
+      - python
+      - -m
+      - listing_moderation.adapters.inbound.worker
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-moderation}:${POSTGRES_PASSWORD:-moderation}@postgres:5432/${POSTGRES_DB:-moderation}
+    stop_grace_period: 20s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      bootstrap:
+        condition: service_completed_successfully
+
 volumes:
   pgdata:

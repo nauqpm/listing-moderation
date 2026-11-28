@@ -1,0 +1,187 @@
+from __future__ import annotations
+
+import logging
+import random
+from collections.abc import Callable
+from dataclasses import dataclass
+from enum import StrEnum
+from uuid import UUID
+
+from listing_moderation.application.errors import (
+    ApplicationError,
+    DatabaseInternalError,
+    DatabaseUnavailableError,
+)
+from listing_moderation.application.ports import (
+    AutomatedModerationUnitOfWork,
+    ClaimedPendingListing,
+)
+from listing_moderation.domain.listings import AutomatedOutcome, ListingStatus
+from listing_moderation.domain.moderation import (
+    ModerationFactError,
+    evaluate_post_r1_moderation,
+    evaluate_pre_duplicate_moderation,
+)
+
+logger = logging.getLogger(__name__)
+
+_OUTCOME_TO_STATUS: dict[AutomatedOutcome, ListingStatus] = {
+    AutomatedOutcome.APPROVED: ListingStatus.AUTO_APPROVED,
+    AutomatedOutcome.REJECTED: ListingStatus.AUTO_REJECTED,
+    AutomatedOutcome.ESCALATED: ListingStatus.NEEDS_HUMAN,
+}
+
+
+class SellerLockContentionError(ApplicationError):
+    """Raised when a seller row lock (FOR NO KEY UPDATE NOWAIT) is already held."""
+
+
+class ModerationPassStatus(StrEnum):
+    """Outcome of a single automated moderation worker pass."""
+
+    IDLE = "idle"
+    PROCESSED = "processed"
+    STALE_WRITE = "stale_write"
+    DEFERRED_CONTENTION = "deferred_contention"
+    DEFERRED_FAILURE = "deferred_failure"
+
+
+@dataclass(frozen=True, slots=True)
+class ModerationPassResult:
+    """Structured result of attempting to moderate one eligible pending listing."""
+
+    status: ModerationPassStatus
+    listing_id: UUID | None = None
+    listing_status: ListingStatus | None = None
+    outcome: AutomatedOutcome | None = None
+    defer_ms: int | None = None
+
+
+def outcome_to_listing_status(outcome: AutomatedOutcome) -> ListingStatus:
+    """Map an AutomatedOutcome to its persisted post-moderation ListingStatus."""
+    return _OUTCOME_TO_STATUS[outcome]
+
+
+class AutomatedModerationService:
+    """Use case that claims and moderates one eligible pending listing per transaction."""
+
+    def __init__(
+        self,
+        uow: AutomatedModerationUnitOfWork,
+        *,
+        contention_defer_ms: Callable[[], int] | None = None,
+        failure_defer_ms: int = 1000,
+    ) -> None:
+        if failure_defer_ms <= 0:
+            raise ValueError("failure_defer_ms must be positive.")
+        self._uow = uow
+        self._contention_defer_ms = contention_defer_ms or (lambda: random.randint(100, 300))
+        self._failure_defer_ms = failure_defer_ms
+
+    def process_next_pending(self) -> ModerationPassResult:
+        """Process at most one eligible pending listing in a READ COMMITTED transaction.
+
+        Flow:
+        1. Claim the oldest eligible pending listing (FOR UPDATE SKIP LOCKED).
+        2. Load current banned keywords and run Stage 1 (R1).
+        3. If R1 rejects, persist auto_rejected without locking the seller.
+        4. If R1 clears, lock and load the seller (FOR NO KEY UPDATE NOWAIT), load the
+           category, execute a fresh non-locking active duplicate SELECT, and run Stage 2.
+        5. Atomically persist the decision via a guarded UPDATE and commit.
+        """
+        claimed: ClaimedPendingListing | None = None
+        try:
+            with self._uow.transaction() as tx:
+                claimed = tx.claim_next_pending_listing()
+                if claimed is None:
+                    return ModerationPassResult(status=ModerationPassStatus.IDLE)
+
+                banned_keywords = tx.load_banned_keywords()
+                decision = evaluate_pre_duplicate_moderation(
+                    listing=claimed.listing,
+                    banned_keywords=banned_keywords,
+                )
+                if decision is None:
+                    seller = tx.lock_and_load_seller(claimed.listing.seller_id)
+                    category = tx.load_category(claimed.listing.category_id)
+                    duplicate_check = tx.find_active_duplicates(
+                        exclude_listing_id=claimed.listing.id,
+                        identity=claimed.listing.duplicate_identity,
+                    )
+                    decision = evaluate_post_r1_moderation(
+                        listing=claimed.listing,
+                        seller=seller,
+                        category=category,
+                        duplicate_check=duplicate_check,
+                    )
+
+                target_status = outcome_to_listing_status(decision.outcome)
+                persisted = tx.persist_automated_decision(
+                    listing_id=claimed.listing.id,
+                    expected_retry_generation=claimed.retry_generation,
+                    target_status=target_status,
+                    outcome=decision.outcome,
+                    reasons=decision.reasons_as_dicts(),
+                )
+        except SellerLockContentionError:
+            if claimed is None:
+                raise
+            defer_ms = self._contention_defer_ms()
+            self._uow.defer_pending_listing(
+                listing_id=claimed.listing.id,
+                expected_retry_generation=claimed.retry_generation,
+                defer_ms=defer_ms,
+            )
+            return ModerationPassResult(
+                status=ModerationPassStatus.DEFERRED_CONTENTION,
+                listing_id=claimed.listing.id,
+                defer_ms=defer_ms,
+            )
+        except ModerationFactError as exc:
+            logger.warning(
+                "Automated moderation failed due to missing or invalid facts: "
+                "listing_id=%s error_type=%s",
+                claimed.listing.id if claimed is not None else None,
+                type(exc).__name__,
+            )
+            if claimed is None:
+                return ModerationPassResult(status=ModerationPassStatus.DEFERRED_FAILURE)
+            self._uow.defer_pending_listing(
+                listing_id=claimed.listing.id,
+                expected_retry_generation=claimed.retry_generation,
+                defer_ms=self._failure_defer_ms,
+            )
+            return ModerationPassResult(
+                status=ModerationPassStatus.DEFERRED_FAILURE,
+                listing_id=claimed.listing.id,
+                defer_ms=self._failure_defer_ms,
+            )
+        except (DatabaseUnavailableError, DatabaseInternalError):
+            raise
+        except Exception:
+            if claimed is not None:
+                try:
+                    self._uow.defer_pending_listing(
+                        listing_id=claimed.listing.id,
+                        expected_retry_generation=claimed.retry_generation,
+                        defer_ms=self._failure_defer_ms,
+                    )
+                except Exception:
+                    logger.warning(
+                        "Failed to defer listing after unexpected error: listing_id=%s",
+                        claimed.listing.id,
+                    )
+            raise
+
+        if persisted is None:
+            return ModerationPassResult(
+                status=ModerationPassStatus.STALE_WRITE,
+                listing_id=claimed.listing.id,
+            )
+
+        return ModerationPassResult(
+            status=ModerationPassStatus.PROCESSED,
+            listing_id=persisted.listing_id,
+            listing_status=persisted.status,
+            outcome=persisted.outcome,
+        )

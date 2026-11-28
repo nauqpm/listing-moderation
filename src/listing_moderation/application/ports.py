@@ -1,10 +1,17 @@
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
-from typing import Protocol
+from datetime import datetime
+from typing import Any, Protocol
 from uuid import UUID
 
-from listing_moderation.domain.listings import ListingStatus, ListingView
-from listing_moderation.domain.reference_data import SeedDataset
+from listing_moderation.domain.listings import (
+    AutomatedOutcome,
+    DuplicateIdentity,
+    ListingStatus,
+    ListingView,
+)
+from listing_moderation.domain.moderation import DuplicateCheckResult, ModerationListingInput
+from listing_moderation.domain.reference_data import BannedKeyword, Category, SeedDataset, Seller
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,3 +118,72 @@ class ListingQueryStore(Protocol):
         limit: int = 20,
     ) -> list[ListingView]:
         """Fetch matching committed listing projections ordered by created_at DESC, id DESC."""
+
+
+@dataclass(frozen=True, slots=True)
+class ClaimedPendingListing:
+    """Minimal listing work-item snapshot claimed for automated moderation."""
+
+    listing: ModerationListingInput
+    retry_generation: int
+
+
+@dataclass(frozen=True, slots=True)
+class PersistedAutomatedDecision:
+    """Committed automated moderation transition returned by a guarded UPDATE."""
+
+    listing_id: UUID
+    status: ListingStatus
+    outcome: AutomatedOutcome
+    decided_at: datetime
+
+
+class AutomatedModerationTransaction(Protocol):
+    """Database operations executed within a single READ COMMITTED moderation transaction."""
+
+    def claim_next_pending_listing(self) -> ClaimedPendingListing | None:
+        """Claim the oldest eligible pending listing using FOR UPDATE SKIP LOCKED."""
+
+    def load_banned_keywords(self) -> tuple[BannedKeyword, ...]:
+        """Load current banned keywords from persistence."""
+
+    def lock_and_load_seller(self, seller_id: str) -> Seller:
+        """Lock the seller row with FOR NO KEY UPDATE NOWAIT and return its reference facts."""
+
+    def load_category(self, category_id: str) -> Category:
+        """Load the category reference record required for moderation rules."""
+
+    def find_active_duplicates(
+        self,
+        *,
+        exclude_listing_id: UUID,
+        identity: DuplicateIdentity,
+    ) -> DuplicateCheckResult:
+        """Run a fresh non-locking SELECT for active duplicates matching identity."""
+
+    def persist_automated_decision(
+        self,
+        *,
+        listing_id: UUID,
+        expected_retry_generation: int,
+        target_status: ListingStatus,
+        outcome: AutomatedOutcome,
+        reasons: list[dict[str, Any]],
+    ) -> PersistedAutomatedDecision | None:
+        """Atomically persist the automated moderation result if guards still hold."""
+
+
+class AutomatedModerationUnitOfWork(Protocol):
+    """Transaction boundary factory for automated moderation and post-rollback deferral."""
+
+    def transaction(self) -> AbstractContextManager[AutomatedModerationTransaction]:
+        """Open a READ COMMITTED transaction, committing on clean exit and rolling back on error."""
+
+    def defer_pending_listing(
+        self,
+        *,
+        listing_id: UUID,
+        expected_retry_generation: int,
+        defer_ms: int,
+    ) -> bool:
+        """Defer next_attempt_at in a separate guarded transaction without charging failures."""
