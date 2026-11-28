@@ -1,0 +1,1 @@
+"""PostgreSQL SQLAlchemy Core adapters."""

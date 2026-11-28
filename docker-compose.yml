@@ -1,0 +1,60 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-moderation}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-moderation}
+      POSTGRES_DB: ${POSTGRES_DB:-moderation}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -h 127.0.0.1 -p 5432 -U "$${POSTGRES_USER:-moderation}" -d "$${POSTGRES_DB:-moderation}"
+      interval: 1s
+      timeout: 2s
+      retries: 30
+      start_period: 1s
+
+  bootstrap:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: runtime
+    image: listing-moderation-app:local
+    restart: "no"
+    command:
+      - python
+      - -m
+      - listing_moderation.adapters.inbound.cli.bootstrap
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-moderation}:${POSTGRES_PASSWORD:-moderation}@postgres:5432/${POSTGRES_DB:-moderation}
+      SEED_DIR: /app/seed
+      ALEMBIC_INI_PATH: /app/alembic.ini
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    image: listing-moderation-app:local
+    pull_policy: never
+    command:
+      - uvicorn
+      - listing_moderation.adapters.inbound.http.app:create_app
+      - --factory
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-moderation}:${POSTGRES_PASSWORD:-moderation}@postgres:5432/${POSTGRES_DB:-moderation}
+    ports:
+      - "${PORT:-8080}:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      bootstrap:
+        condition: service_completed_successfully
+
+volumes:
+  pgdata:

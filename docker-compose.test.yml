@@ -1,0 +1,34 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: moderation
+      POSTGRES_PASSWORD: moderation
+      POSTGRES_DB: moderation_test
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -h 127.0.0.1 -p 5432 -U moderation -d moderation_test
+      interval: 1s
+      timeout: 2s
+      retries: 30
+      start_period: 1s
+
+  test:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: test
+    image: listing-moderation-test:local
+    environment:
+      DATABASE_URL: postgresql+psycopg://moderation:moderation@postgres:5432/moderation_test
+      SEED_DIR: /app/seed
+      ALEMBIC_INI_PATH: /app/alembic.ini
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command:
+      - pytest
+      - -v
