@@ -127,6 +127,8 @@ class ClaimedPendingListing:
 
     listing: ModerationListingInput
     retry_generation: int
+    failure_count: int = 0
+    next_attempt_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,6 +147,8 @@ class ClaimedAutoApprovedListing:
 
     listing_id: UUID
     retry_generation: int
+    failure_count: int = 0
+    next_attempt_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,6 +167,8 @@ class ClaimedExpirableListing:
     listing_id: UUID
     seller_id: str
     retry_generation: int
+    failure_count: int = 0
+    next_attempt_at: datetime | None = None
 
 
 class AutomatedModerationTransaction(Protocol):
@@ -240,12 +246,26 @@ class AutomatedModerationUnitOfWork(Protocol):
     def transaction(self) -> AbstractContextManager[AutomatedModerationTransaction]:
         """Open a READ COMMITTED transaction, committing on clean exit and rolling back on error."""
 
+    def record_item_failure(
+        self,
+        *,
+        listing_id: UUID,
+        phase: ListingStatus,
+        expected_retry_generation: int,
+        expected_failure_count: int,
+        expected_next_attempt_at: datetime | None,
+        ttl_seconds: int | None = None,
+    ) -> bool:
+        """After rollback, atomically charge a confirmed fact failure to the observed attempt."""
+
     def defer_pending_listing(
         self,
         *,
         listing_id: UUID,
         expected_retry_generation: int,
         defer_ms: int,
+        expected_failure_count: int,
+        expected_next_attempt_at: datetime | None,
     ) -> bool:
         """Defer next_attempt_at for a pending listing in a separate guarded transaction."""
 
@@ -255,6 +275,8 @@ class AutomatedModerationUnitOfWork(Protocol):
         listing_id: UUID,
         expected_retry_generation: int,
         defer_ms: int,
+        expected_failure_count: int,
+        expected_next_attempt_at: datetime | None,
     ) -> bool:
         """Defer next_attempt_at for an auto_approved listing in a separate guarded transaction."""
 
@@ -265,6 +287,8 @@ class AutomatedModerationUnitOfWork(Protocol):
         expected_retry_generation: int,
         defer_ms: int,
         ttl_seconds: int,
+        expected_failure_count: int,
+        expected_next_attempt_at: datetime | None,
     ) -> bool:
         """Defer next_attempt_at for a TTL-eligible published listing in a guarded transaction."""
 

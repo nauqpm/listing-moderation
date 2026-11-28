@@ -6,7 +6,7 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import Connection, DateTime, Engine, Select, Update, func, or_, select, update
+from sqlalchemy import Connection, DateTime, Engine, Select, Update, case, func, or_, select, update
 from sqlalchemy.exc import DBAPIError
 
 from listing_moderation.adapters.outbound.postgres.listings import (
@@ -21,7 +21,11 @@ from listing_moderation.adapters.outbound.postgres.schema import (
     listings_table,
     sellers_table,
 )
-from listing_moderation.application.errors import ApplicationError
+from listing_moderation.application.errors import (
+    ApplicationError,
+    DatabaseInternalError,
+    RequeueError,
+)
 from listing_moderation.application.moderation import SellerLockContentionError
 from listing_moderation.application.ports import (
     ClaimedAutoApprovedListing,
@@ -63,12 +67,16 @@ _MODERATION_CLAIM_COLUMNS = (
     listings_table.c.description,
     listings_table.c.price_vnd,
     listings_table.c.retry_generation,
+    listings_table.c.failure_count,
+    listings_table.c.next_attempt_at,
 )
 
 # Minimal columns needed for publication; excludes payload, content, and seller/category refs.
 _PUBLICATION_CLAIM_COLUMNS = (
     listings_table.c.id,
     listings_table.c.retry_generation,
+    listings_table.c.failure_count,
+    listings_table.c.next_attempt_at,
 )
 
 # Minimal columns needed for expiry: target identity, seller lock key, and stale-write guard.
@@ -76,6 +84,8 @@ _EXPIRY_CLAIM_COLUMNS = (
     listings_table.c.id,
     listings_table.c.seller_id,
     listings_table.c.retry_generation,
+    listings_table.c.failure_count,
+    listings_table.c.next_attempt_at,
 )
 
 # Minimal columns needed for human-decision locking & R3 check; excludes payload and retry fields.
@@ -275,17 +285,24 @@ def _build_defer_listing_query(
     expected_retry_generation: int,
     defer_ms: int,
     eligibility_predicates: tuple[Any, ...],
+    expected_failure_count: int,
+    expected_next_attempt_at: datetime | None,
 ) -> Update:
     """Build a guarded UPDATE deferring next_attempt_at using PostgreSQL database time."""
     if defer_ms <= 0:
         raise ValueError("defer_ms must be a positive integer.")
     defer_seconds = defer_ms / 1000.0
+    observed = (
+        listings_table.c.failure_count == expected_failure_count,
+        listings_table.c.next_attempt_at.is_not_distinct_from(expected_next_attempt_at),
+    )
     return (
         update(listings_table)
         .where(
             listings_table.c.id == listing_id,
             listings_table.c.retry_generation == expected_retry_generation,
             *eligibility_predicates,
+            *observed,
         )
         .values(
             next_attempt_at=func.now() + func.make_interval(0, 0, 0, 0, 0, 0, defer_seconds),
@@ -299,6 +316,8 @@ def build_defer_pending_listing_query(
     listing_id: UUID,
     expected_retry_generation: int,
     defer_ms: int,
+    expected_failure_count: int,
+    expected_next_attempt_at: datetime | None,
 ) -> Update:
     """Build the guarded UPDATE deferring next_attempt_at for an eligible pending listing.
 
@@ -307,6 +326,8 @@ def build_defer_pending_listing_query(
     preventing stale defers from overwriting decisions or shortening newer schedules.
     """
     return _build_defer_listing_query(
+        expected_failure_count=expected_failure_count,
+        expected_next_attempt_at=expected_next_attempt_at,
         listing_id=listing_id,
         expected_retry_generation=expected_retry_generation,
         defer_ms=defer_ms,
@@ -374,9 +395,13 @@ def build_defer_auto_approved_listing_query(
     listing_id: UUID,
     expected_retry_generation: int,
     defer_ms: int,
+    expected_failure_count: int,
+    expected_next_attempt_at: datetime | None,
 ) -> Update:
     """Build the guarded UPDATE deferring next_attempt_at for an eligible auto_approved listing."""
     return _build_defer_listing_query(
+        expected_failure_count=expected_failure_count,
+        expected_next_attempt_at=expected_next_attempt_at,
         listing_id=listing_id,
         expected_retry_generation=expected_retry_generation,
         defer_ms=defer_ms,
@@ -440,9 +465,13 @@ def build_defer_published_listing_query(
     expected_retry_generation: int,
     defer_ms: int,
     ttl_seconds: int,
+    expected_failure_count: int,
+    expected_next_attempt_at: datetime | None,
 ) -> Update:
     """Build the guarded UPDATE deferring next_attempt_at for a TTL-eligible published listing."""
     return _build_defer_listing_query(
+        expected_failure_count=expected_failure_count,
+        expected_next_attempt_at=expected_next_attempt_at,
         listing_id=listing_id,
         expected_retry_generation=expected_retry_generation,
         defer_ms=defer_ms,
@@ -450,6 +479,59 @@ def build_defer_published_listing_query(
             *_eligible_published_predicates(func.now()),
             build_ttl_due_predicate(ttl_seconds, func.now()),
         ),
+    )
+
+
+def build_record_item_failure_query(
+    *,
+    listing_id: UUID,
+    phase: ListingStatus,
+    expected_retry_generation: int,
+    expected_failure_count: int,
+    expected_next_attempt_at: datetime | None,
+    ttl_seconds: int | None = None,
+) -> Update:
+    """Charge only the still-eligible observation, after its processing rollback.
+
+    Count and schedule compare-and-set prevents a delayed recorder overwriting a
+    subsequent attempt, even when that attempt's retry deadline has already elapsed.
+    """
+    if not 0 <= expected_failure_count < 5:
+        raise ValueError("Expected failure count must be between zero and four.")
+    if phase is ListingStatus.PENDING:
+        eligibility = _eligible_pending_predicates()
+    elif phase is ListingStatus.AUTO_APPROVED:
+        eligibility = _eligible_auto_approved_predicates()
+    elif phase is ListingStatus.PUBLISHED and ttl_seconds is not None:
+        eligibility = (
+            *_eligible_published_predicates(func.clock_timestamp()),
+            build_ttl_due_predicate(ttl_seconds, func.clock_timestamp()),
+        )
+    else:
+        raise ValueError("Failure recording requires an eligible processing phase and TTL.")
+    clock = func.clock_timestamp(type_=DateTime(timezone=True))
+    count = listings_table.c.failure_count + 1
+    return (
+        update(listings_table)
+        .where(
+            listings_table.c.id == listing_id,
+            listings_table.c.retry_generation == expected_retry_generation,
+            listings_table.c.failure_count == expected_failure_count,
+            listings_table.c.next_attempt_at.is_not_distinct_from(expected_next_attempt_at),
+            *eligibility,
+        )
+        .values(
+            failure_count=count,
+            last_failed_at=clock,
+            last_error_code="invalid_item_facts",
+            next_attempt_at=case(
+                (count >= 5, None),
+                else_=clock + func.make_interval(0, 0, 0, 0, 0, 0,
+                                                 float(2 ** expected_failure_count)),
+            ),
+            processing_blocked_at=case((count >= 5, clock), else_=None),
+        )
+        .returning(listings_table.c.id)
     )
 
 
@@ -552,7 +634,10 @@ class PostgresAutomatedModerationTransaction:
             description=row["description"],
             price_vnd=row["price_vnd"],
         )
-        return ClaimedPendingListing(listing=listing, retry_generation=row["retry_generation"])
+        return ClaimedPendingListing(
+            listing=listing, retry_generation=row["retry_generation"],
+            failure_count=row["failure_count"], next_attempt_at=row["next_attempt_at"],
+        )
 
     def load_banned_keywords(self) -> tuple[BannedKeyword, ...]:
         stmt = select(
@@ -560,13 +645,15 @@ class PostgresAutomatedModerationTransaction:
             banned_keywords_table.c.normalized_term,
         ).order_by(banned_keywords_table.c.normalized_term.asc())
         rows = self._conn.execute(stmt).mappings().all()
+        if not rows:
+            raise DatabaseInternalError()
         try:
             return tuple(
                 BannedKeyword(term=row["term"], normalized_term=row["normalized_term"])
                 for row in rows
             )
-        except SeedValidationError as exc:
-            raise ModerationFactError(str(exc)) from exc
+        except SeedValidationError:
+            raise DatabaseInternalError() from None
 
     def lock_and_load_seller(self, seller_id: str) -> Seller:
         row = self._execute_nowait(build_lock_seller_query(seller_id))
@@ -655,6 +742,8 @@ class PostgresAutomatedModerationTransaction:
         return ClaimedAutoApprovedListing(
             listing_id=row["id"],
             retry_generation=row["retry_generation"],
+            failure_count=row["failure_count"],
+            next_attempt_at=row["next_attempt_at"],
         )
 
     def claim_next_auto_approved_listing(self) -> ClaimedAutoApprovedListing | None:
@@ -668,6 +757,8 @@ class PostgresAutomatedModerationTransaction:
         return ClaimedAutoApprovedListing(
             listing_id=row["id"],
             retry_generation=row["retry_generation"],
+            failure_count=row["failure_count"],
+            next_attempt_at=row["next_attempt_at"],
         )
 
     def persist_publication(
@@ -701,6 +792,8 @@ class PostgresAutomatedModerationTransaction:
             listing_id=row["id"],
             seller_id=row["seller_id"],
             retry_generation=row["retry_generation"],
+            failure_count=row["failure_count"],
+            next_attempt_at=row["next_attempt_at"],
         )
 
     def lock_seller(self, seller_id: str) -> None:
@@ -757,14 +850,101 @@ class PostgresAutomatedModerationUnitOfWork:
         except Exception as exc:
             _raise_classified_database_error(exc, operation=operation)
 
+    def inspect_blocked(self, *, limit: int = 20) -> list[dict[str, Any]]:
+        """Bounded deterministic operator projection; contains no listing content."""
+        if not 1 <= limit <= 100:
+            raise ValueError("Limit must be between 1 and 100.")
+        columns = (
+            listings_table.c.id, listings_table.c.status, listings_table.c.failure_count,
+            listings_table.c.last_error_code, listings_table.c.last_failed_at,
+            listings_table.c.processing_blocked_at, listings_table.c.retry_generation,
+        )
+        try:
+            with self._engine.connect() as conn:
+                rows = conn.execute(
+                    select(*columns)
+                    .where(listings_table.c.processing_blocked_at.is_not(None))
+                    .order_by(
+                        listings_table.c.processing_blocked_at.asc(), listings_table.c.id.asc(),
+                    )
+                    .limit(limit)
+                ).mappings().all()
+                return [dict(row) for row in rows]
+        except Exception as exc:
+            _raise_classified_database_error(exc, operation="blocked inspection")
+
+    def requeue_blocked(self, listing_id: UUID) -> int:
+        """Lock, verify and clear only retry state; return the committed new generation.
+
+        A published row may be requeued with TTL disabled or not yet due. Clearing
+        its block never forces expiry: the normal worker claim still enforces TTL.
+        """
+        try:
+            with self._engine.connect() as conn, conn.begin():
+                row = conn.execute(
+                    select(listings_table.c.status, listings_table.c.processing_blocked_at,
+                           listings_table.c.retry_generation)
+                    .where(listings_table.c.id == listing_id)
+                    .with_for_update()
+                ).mappings().one_or_none()
+                if row is None:
+                    raise RequeueError("Listing does not exist.")
+                if row["processing_blocked_at"] is None or row["status"] not in (
+                    "pending", "auto_approved", "published",
+                ):
+                    raise RequeueError("Listing is not blocked in an eligible processing phase.")
+                generation = conn.execute(
+                    update(listings_table)
+                    .where(
+                        listings_table.c.id == listing_id,
+                        listings_table.c.status == row["status"],
+                        listings_table.c.retry_generation == row["retry_generation"],
+                        listings_table.c.processing_blocked_at.is_not(None),
+                    )
+                    .values(
+                        failure_count=0, next_attempt_at=None, last_failed_at=None,
+                        last_error_code=None, processing_blocked_at=None,
+                        retry_generation=listings_table.c.retry_generation + 1,
+                    )
+                    .returning(listings_table.c.retry_generation)
+                ).scalar_one()
+            return generation
+        except RequeueError:
+            raise
+        except Exception as exc:
+            _raise_classified_database_error(exc, operation="blocked requeue")
+
+    def record_item_failure(
+        self,
+        *,
+        listing_id: UUID,
+        phase: ListingStatus,
+        expected_retry_generation: int,
+        expected_failure_count: int,
+        expected_next_attempt_at: datetime | None,
+        ttl_seconds: int | None = None,
+    ) -> bool:
+        stmt = build_record_item_failure_query(
+            listing_id=listing_id, phase=phase,
+            expected_retry_generation=expected_retry_generation,
+            expected_failure_count=expected_failure_count,
+            expected_next_attempt_at=expected_next_attempt_at,
+            ttl_seconds=ttl_seconds,
+        )
+        return self._execute_defer(stmt, operation="item failure recording")
+
     def defer_pending_listing(
         self,
         *,
         listing_id: UUID,
         expected_retry_generation: int,
         defer_ms: int,
+        expected_failure_count: int,
+        expected_next_attempt_at: datetime | None,
     ) -> bool:
         stmt = build_defer_pending_listing_query(
+            expected_failure_count=expected_failure_count,
+            expected_next_attempt_at=expected_next_attempt_at,
             listing_id=listing_id,
             expected_retry_generation=expected_retry_generation,
             defer_ms=defer_ms,
@@ -777,8 +957,12 @@ class PostgresAutomatedModerationUnitOfWork:
         listing_id: UUID,
         expected_retry_generation: int,
         defer_ms: int,
+        expected_failure_count: int,
+        expected_next_attempt_at: datetime | None,
     ) -> bool:
         stmt = build_defer_auto_approved_listing_query(
+            expected_failure_count=expected_failure_count,
+            expected_next_attempt_at=expected_next_attempt_at,
             listing_id=listing_id,
             expected_retry_generation=expected_retry_generation,
             defer_ms=defer_ms,
@@ -792,8 +976,12 @@ class PostgresAutomatedModerationUnitOfWork:
         expected_retry_generation: int,
         defer_ms: int,
         ttl_seconds: int,
+        expected_failure_count: int,
+        expected_next_attempt_at: datetime | None,
     ) -> bool:
         stmt = build_defer_published_listing_query(
+            expected_failure_count=expected_failure_count,
+            expected_next_attempt_at=expected_next_attempt_at,
             listing_id=listing_id,
             expected_retry_generation=expected_retry_generation,
             defer_ms=defer_ms,

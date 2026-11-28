@@ -131,7 +131,7 @@ class ModerationWorkerPool:
                 elif recovery.status is PublicationPassStatus.DEFERRED_FAILURE:
                     logger.warning(
                         "Worker slot %d deferred auto_approved listing_id=%s "
-                        "after publication failure (%sms)",
+                        "after publication failure (retry_delay_ms=%s)",
                         slot_id,
                         recovery.listing_id,
                         recovery.defer_ms,
@@ -197,7 +197,8 @@ class ModerationWorkerPool:
             )
         elif expiry.status is ModerationPassStatus.DEFERRED_FAILURE:
             logger.warning(
-                "Worker slot %d deferred published listing_id=%s after expiry failure (%sms)",
+                "Worker slot %d deferred published listing_id=%s "
+                "after expiry failure (retry_delay_ms=%s)",
                 slot_id,
                 expiry.listing_id,
                 expiry.defer_ms,
@@ -223,7 +224,8 @@ class ModerationWorkerPool:
             )
         elif result.status is ModerationPassStatus.DEFERRED_FAILURE:
             logger.warning(
-                "Worker slot %d deferred listing_id=%s after processing failure (%sms)",
+                "Worker slot %d deferred listing_id=%s "
+                "after processing failure (retry_delay_ms=%s)",
                 slot_id,
                 result.listing_id,
                 result.defer_ms,
@@ -239,7 +241,6 @@ def build_worker_pool(settings: Settings) -> tuple[ModerationWorkerPool, Engine]
     service = AutomatedModerationService(
         uow,
         contention_defer_ms=lambda: random.randint(min_defer, max_defer),
-        failure_defer_ms=settings.worker_failure_defer_ms,
     )
     pool = ModerationWorkerPool(
         service,

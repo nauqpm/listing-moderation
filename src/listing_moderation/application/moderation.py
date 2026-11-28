@@ -118,13 +118,9 @@ class AutomatedModerationService:
         uow: AutomatedModerationUnitOfWork,
         *,
         contention_defer_ms: Callable[[], int] | None = None,
-        failure_defer_ms: int = 1000,
     ) -> None:
-        if failure_defer_ms <= 0:
-            raise ValueError("failure_defer_ms must be positive.")
         self._uow = uow
         self._contention_defer_ms = contention_defer_ms or (lambda: random.randint(100, 300))
-        self._failure_defer_ms = failure_defer_ms
 
     def process_next_pending(self) -> ModerationPassResult:
         """Process at most one eligible pending listing in a READ COMMITTED transaction.
@@ -178,6 +174,8 @@ class AutomatedModerationService:
                 raise
             defer_ms = self._contention_defer_ms()
             self._uow.defer_pending_listing(
+                expected_failure_count=claimed.failure_count,
+                expected_next_attempt_at=claimed.next_attempt_at,
                 listing_id=claimed.listing.id,
                 expected_retry_generation=claimed.retry_generation,
                 defer_ms=defer_ms,
@@ -187,41 +185,18 @@ class AutomatedModerationService:
                 listing_id=claimed.listing.id,
                 defer_ms=defer_ms,
             )
-        except ModerationFactError as exc:
-            logger.warning(
-                "Automated moderation failed due to missing or invalid facts: "
-                "listing_id=%s error_type=%s",
-                claimed.listing.id if claimed is not None else None,
-                type(exc).__name__,
-            )
+        except ModerationFactError:
             if claimed is None:
-                return ModerationPassResult(status=ModerationPassStatus.DEFERRED_FAILURE)
-            self._uow.defer_pending_listing(
-                listing_id=claimed.listing.id,
-                expected_retry_generation=claimed.retry_generation,
-                defer_ms=self._failure_defer_ms,
-            )
+                raise
+            recorded = self._record_failure(claimed, ListingStatus.PENDING)
             return ModerationPassResult(
-                status=ModerationPassStatus.DEFERRED_FAILURE,
+                status=(
+                    ModerationPassStatus.DEFERRED_FAILURE
+                    if recorded else ModerationPassStatus.STALE_WRITE
+                ),
                 listing_id=claimed.listing.id,
-                defer_ms=self._failure_defer_ms,
+                defer_ms=self._retry_delay_ms(claimed.failure_count),
             )
-        except (DatabaseUnavailableError, DatabaseInternalError):
-            raise
-        except Exception:
-            if claimed is not None:
-                try:
-                    self._uow.defer_pending_listing(
-                        listing_id=claimed.listing.id,
-                        expected_retry_generation=claimed.retry_generation,
-                        defer_ms=self._failure_defer_ms,
-                    )
-                except Exception:
-                    logger.warning(
-                        "Failed to defer listing after unexpected error: listing_id=%s",
-                        claimed.listing.id,
-                    )
-            raise
 
         if persisted is None:
             return ModerationPassResult(
@@ -300,20 +275,19 @@ class AutomatedModerationService:
                 ttl_seconds,
                 ModerationPassStatus.DEFERRED_CONTENTION,
             )
-        except ModerationFactError as exc:
+        except ModerationFactError:
             if claimed is None:
                 raise
-            logger.warning(
-                "Listing expiry failed due to missing or invalid facts; deferring listing: "
-                "listing_id=%s error_type=%s",
-                claimed.listing_id,
-                type(exc).__name__,
+            recorded = self._record_failure(
+                claimed, ListingStatus.PUBLISHED, ttl_seconds=ttl_seconds,
             )
-            return self._defer_expiry(
-                claimed,
-                self._failure_defer_ms,
-                ttl_seconds,
-                ModerationPassStatus.DEFERRED_FAILURE,
+            return ModerationPassResult(
+                status=(
+                    ModerationPassStatus.DEFERRED_FAILURE
+                    if recorded else ModerationPassStatus.STALE_WRITE
+                ),
+                listing_id=claimed.listing_id,
+                defer_ms=self._retry_delay_ms(claimed.failure_count),
             )
 
         return ModerationPassResult(
@@ -335,12 +309,41 @@ class AutomatedModerationService:
     ) -> ModerationPassResult:
         """Apply the guarded post-rollback deferral to a TTL-eligible published listing."""
         self._uow.defer_published_listing(
+            expected_failure_count=claimed.failure_count,
+            expected_next_attempt_at=claimed.next_attempt_at,
             listing_id=claimed.listing_id,
             expected_retry_generation=claimed.retry_generation,
             defer_ms=defer_ms,
             ttl_seconds=ttl_seconds,
         )
         return ModerationPassResult(status=status, listing_id=claimed.listing_id, defer_ms=defer_ms)
+
+    @staticmethod
+    def _retry_delay_ms(observed_failure_count: int) -> int | None:
+        return 1000 * (2 ** observed_failure_count) if observed_failure_count < 4 else None
+
+    def _record_failure(
+        self,
+        claimed: ClaimedPendingListing | ClaimedAutoApprovedListing | ClaimedExpirableListing,
+        phase: ListingStatus,
+        *,
+        ttl_seconds: int | None = None,
+    ) -> bool:
+        listing_id = (
+            claimed.listing.id if isinstance(claimed, ClaimedPendingListing) else claimed.listing_id
+        )
+        logger.warning(
+            "Confirmed item failure: listing_id=%s phase=%s code=invalid_item_facts",
+            listing_id, phase.value,
+        )
+        return self._uow.record_item_failure(
+            listing_id=listing_id,
+            phase=phase,
+            expected_retry_generation=claimed.retry_generation,
+            expected_failure_count=claimed.failure_count,
+            expected_next_attempt_at=claimed.next_attempt_at,
+            ttl_seconds=ttl_seconds,
+        )
 
     def _execute_publication(
         self,
@@ -363,37 +366,17 @@ class AutomatedModerationService:
                     listing_id=claimed.listing_id,
                     expected_retry_generation=claimed.retry_generation,
                 )
-        except DatabaseUnavailableError:
-            raise
-        except Exception as exc:
+        except ModerationFactError:
             if claimed is None:
                 raise
-            logger.warning(
-                "Automated publication failed after claim; deferring listing: "
-                "listing_id=%s error_type=%s",
-                claimed.listing_id,
-                type(exc).__name__,
-            )
-            try:
-                self._uow.defer_auto_approved_listing(
-                    listing_id=claimed.listing_id,
-                    expected_retry_generation=claimed.retry_generation,
-                    defer_ms=self._failure_defer_ms,
-                )
-            except DatabaseUnavailableError:
-                raise
-            except Exception as defer_exc:
-                logger.warning(
-                    "Failed to defer auto_approved listing after error: "
-                    "listing_id=%s error_type=%s",
-                    claimed.listing_id,
-                    type(defer_exc).__name__,
-                )
-                raise exc from None
+            recorded = self._record_failure(claimed, ListingStatus.AUTO_APPROVED)
             return PublicationPassResult(
-                status=PublicationPassStatus.DEFERRED_FAILURE,
+                status=(
+                    PublicationPassStatus.DEFERRED_FAILURE
+                    if recorded else PublicationPassStatus.STALE_WRITE
+                ),
                 listing_id=claimed.listing_id,
-                defer_ms=self._failure_defer_ms,
+                defer_ms=self._retry_delay_ms(claimed.failure_count),
             )
 
         if persisted is None:

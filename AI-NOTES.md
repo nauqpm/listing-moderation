@@ -36,3 +36,83 @@ This is the planned Gemini workflow. The work recorded at the M1.1 baseline was 
 ## Reflection to complete before submission
 
 I still need to add my own reflection on what the review changed, where delegation helped, and which parts of the workflow I would improve.
+
+## M5.1 — Worker retry and operator CLI
+
+Codex implemented the shared post-rollback SQL failure update and argparse operator
+commands against approved baseline 49147cd. The implementation reuses the worker unit
+of work, three-pass topology, existing retry columns and guarded eligibility/defer
+helpers. New code boundaries are one shared failure-recording operation and the CLI
+entry point, plus a static operator rejection exception; no retry framework,
+dependency, table or migration.
+
+Review and verification catches:
+- Old publication tests classified `RuntimeError` as item-specific merely because it
+  occurred after claim; those tests now expect propagation, while explicit
+  `ModerationFactError` injection covers confirmed per-item rollback.
+- Global R1 banned-keyword invalidity is treated as systemic `DatabaseInternalError`
+  rather than charged to whichever listing was claimed.
+- Observation guards on both failure and contention writes enforce exact prior
+  `failure_count` and `next_attempt_at` equality even when a newer schedule is due.
+- Ruff `I001` import ordering in the two new test files was fixed and the unit test
+  file was renamed to `tests/unit/test_worker_retry_service.py` to prevent a pytest
+  basename collision with `tests/integration/test_worker_retry.py`.
+- `test_budget_restart_block_and_requeue_preserves_business_state` previously passed
+  the post-block `failure_count=5` into a simulated pre-requeue delayed failure
+  recorder; updated to pass `expected_failure_count=0, expected_next_attempt_at=None`
+  with the pre-requeue `retry_generation=0`, strictly testing the generation guard.
+
+Verified evidence:
+- User-side WSL Ubuntu `make lint`: PASS (`All checks passed!`).
+- User-side WSL Ubuntu `make test`: PASS (`716 passed, 1 warning in 44.30s` — 512
+  unit/HTTP tests and 204 PostgreSQL 17 integration tests, including all 57 new M5.1
+  tests).
+- Isolated Docker Compose runtime session (`PORT=18080`, project `lm-run-m51`):
+  - `GET /livez` and `GET /readyz` returned `200 {"status":"ok"}`.
+  - Temporary test-only `ModerationFactError` injection for one pending listing
+    exercised 5 failures with `retry_delay_ms=1000, 2000, 4000, 8000, None`
+    (`code=invalid_item_facts`), blocking on failure 5 while a concurrent healthy
+    listing processed to `published` (`R4`).
+  - Restarting the unmodified `worker` container preserved the blocked state.
+  - `docker compose -p lm-run-m51 exec -T worker python -m listing_moderation.adapters.inbound.cli.operator inspect-blocked --limit 20`
+    reported `failure_count=5`, `last_error_code="invalid_item_facts"`,
+    `retry_generation=0`, `status="pending"`, and non-null `processing_blocked_at`.
+  - `docker compose -p lm-run-m51 exec -T worker python -m listing_moderation.adapters.inbound.cli.operator requeue --listing-id <id>`
+    returned `{"listing_id": "...", "retry_generation": 1}`; the unmodified worker
+    resumed and published the listing (`status=published`, `failure_count=0`,
+    `retry_generation=1`, `processing_blocked_at IS NULL`), `inspect-blocked` became
+    empty, and the healthy listing's committed decision remained unchanged.
+  - `SIGTERM` shutdown + `down -v --remove-orphans` left `0` containers and `0`
+    volumes for `lm-run-m51` (warm Docker cache, not a cold-start measurement).
+
+Post-rollback accounting is intentionally not exactly once across crashes: charges
+can be lost between transactions or coalesced for overlapping identical snapshots.
+
+### M5.1 change inventory
+
+Production physical-line diff: +359 / -83 (net +276) across seven files; the new
+operator CLI is 77 lines. These counts include comments and blank lines.
+
+- src/listing_moderation/adapters/inbound/cli/operator.py (new)
+- src/listing_moderation/adapters/inbound/worker.py
+- src/listing_moderation/adapters/outbound/postgres/moderation.py
+- src/listing_moderation/application/errors.py
+- src/listing_moderation/application/moderation.py
+- src/listing_moderation/application/ports.py
+- src/listing_moderation/config.py
+- tests/unit/test_worker_retry_service.py (new)
+- tests/unit/test_moderation_worker.py
+- tests/unit/test_expiry_service.py
+- tests/integration/test_worker_retry.py (new)
+- tests/integration/test_automated_moderation.py
+- tests/integration/test_automated_publication.py
+- tests/integration/test_listing_expiry.py
+- README.md
+- ARCHITECTURE.md
+- ASSUMPTIONS.md
+- AI-NOTES.md
+
+Protected-file diff review found no changes to openapi.yaml, seed/, Alembic revisions,
+SQLAlchemy schema or pyproject.toml. The seven production files reuse existing
+transaction infrastructure. The only new exception is RequeueError for static,
+sanitized CLI rejections. No new domain model or generic abstraction was introduced.

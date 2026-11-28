@@ -35,7 +35,7 @@ from listing_moderation.adapters.outbound.postgres.schema import (
     listings_table,
     sellers_table,
 )
-from listing_moderation.application.errors import DatabaseUnavailableError
+from listing_moderation.application.errors import DatabaseInternalError, DatabaseUnavailableError
 from listing_moderation.application.moderation import (
     AutomatedModerationService,
     ModerationPassStatus,
@@ -728,26 +728,24 @@ def test_missing_facts_and_mid_tx_failures_produce_no_partial_results(
     _bootstrap(database_url, seed_dir, alembic_ini_path)
     listing_id = _seed_pending(clean_db_engine, seller_id="s-1002", title="Clean phone")
 
-    # (a) Empty banned_keywords table -> ModerationFactError -> rolled back & deferred.
+    # (a) Missing global R1 facts are systemic; no arbitrary listing is charged.
     with clean_db_engine.begin() as conn:
         conn.execute(delete(banned_keywords_table))
 
     service = AutomatedModerationService(
         PostgresAutomatedModerationUnitOfWork(clean_db_engine),
-        failure_defer_ms=500,
     )
-    res = service.process_next_pending()
-    assert res.status is ModerationPassStatus.DEFERRED_FAILURE
-    assert res.listing_id == listing_id
-    # Immediate second pass does not spin tightly on the deferred row.
-    assert service.process_next_pending().status is ModerationPassStatus.IDLE
+    with pytest.raises(DatabaseInternalError):
+        service.process_next_pending()
 
     rec = _load(clean_db_engine, listing_id)
     assert rec.status is ListingStatus.PENDING
     assert rec.automated_outcome is None
     assert rec.automated_reasons is None
     assert rec.automated_decided_at is None
-    assert rec.next_attempt_at is not None
+    assert rec.next_attempt_at is None
+    assert rec.failure_count == 0
+    assert rec.last_failed_at is None
 
     # Restore reference data and make listing immediately eligible again.
     _bootstrap(database_url, seed_dir, alembic_ini_path)
@@ -775,7 +773,6 @@ def test_missing_facts_and_mid_tx_failures_produce_no_partial_results(
 
     failing_service = AutomatedModerationService(
         _FailingAfterPersistUoW(clean_db_engine),
-        failure_defer_ms=200,
     )
     with pytest.raises(RuntimeError, match="Simulated crash before commit"):
         failing_service.process_next_pending()
@@ -890,18 +887,21 @@ def test_existing_decisions_and_guarded_conditions_cannot_be_overwritten(
     # or already future-scheduled listings (must not shorten a newer retry schedule).
     assert (
         uow.defer_pending_listing(
+            expected_failure_count=0, expected_next_attempt_at=None,
             listing_id=decided_id, expected_retry_generation=0, defer_ms=200
         )
         is False
     )
     assert (
         uow.defer_pending_listing(
+            expected_failure_count=0, expected_next_attempt_at=None,
             listing_id=stale_gen_id, expected_retry_generation=1, defer_ms=200
         )
         is False
     )
     assert (
         uow.defer_pending_listing(
+            expected_failure_count=0, expected_next_attempt_at=None,
             listing_id=blocked_id, expected_retry_generation=0, defer_ms=200
         )
         is False
@@ -909,6 +909,7 @@ def test_existing_decisions_and_guarded_conditions_cannot_be_overwritten(
     original_future_next_attempt = _load(clean_db_engine, deferred_id).next_attempt_at
     assert (
         uow.defer_pending_listing(
+            expected_failure_count=0, expected_next_attempt_at=None,
             listing_id=deferred_id, expected_retry_generation=0, defer_ms=200
         )
         is False

@@ -8,3 +8,7 @@ class DatabaseUnavailableError(ApplicationError):
 
 class DatabaseInternalError(ApplicationError):
     """Raised on unexpected non-transient database errors without leaking driver diagnostics."""
+
+
+class RequeueError(ApplicationError):
+    """Static operator rejection safe to display on the internal CLI."""

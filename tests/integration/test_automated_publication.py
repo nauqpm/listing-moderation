@@ -14,7 +14,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import Engine, delete, select
+from sqlalchemy import Engine, delete, select, update
 
 from listing_moderation.adapters.inbound.cli.bootstrap import run_bootstrap
 from listing_moderation.adapters.inbound.http.app import create_app
@@ -43,6 +43,7 @@ from listing_moderation.application.moderation import (
 )
 from listing_moderation.config import Settings
 from listing_moderation.domain.listings import AutomatedOutcome, ListingStatus
+from listing_moderation.domain.moderation import ModerationFactError
 
 pytestmark = pytest.mark.integration
 
@@ -384,19 +385,18 @@ def test_publication_rollback_defers_and_recovers_once_due(
                 def _persist_then_fail(**kwargs):
                     persisted = orig_persist(**kwargs)
                     assert persisted is not None
-                    raise RuntimeError("Simulated crash before publish commit")
+                    raise ModerationFactError("Confirmed item-specific publication failure")
 
                 tx.persist_publication = _persist_then_fail  # type: ignore[method-assign]
                 yield tx
 
     failing_service = AutomatedModerationService(
         _RollbackAfterPublishUpdateUoW(clean_db_engine),
-        failure_defer_ms=150,
     )
     failed = failing_service.recover_next_auto_approved()
     assert failed.status is PublicationPassStatus.DEFERRED_FAILURE
     assert failed.listing_id == listing_id
-    assert failed.defer_ms == 150
+    assert failed.defer_ms == 1000
 
     # Rollback preserved auto_approved with NULL published_at and deferred next_attempt_at.
     rolled_back = _load(clean_db_engine, listing_id)
@@ -411,7 +411,9 @@ def test_publication_rollback_defers_and_recovers_once_due(
     assert healthy_service.recover_next_auto_approved().status is PublicationPassStatus.IDLE
 
     # Once due, recovery succeeds cleanly and clears next_attempt_at.
-    time.sleep(0.20)
+    with clean_db_engine.begin() as conn:
+        conn.execute(update(listings_table).where(listings_table.c.id == listing_id)
+                     .values(next_attempt_at=None))
     recovered = healthy_service.recover_next_auto_approved()
     assert recovered.status is PublicationPassStatus.PUBLISHED
     assert recovered.listing_id == listing_id
@@ -696,24 +698,28 @@ def test_ineligible_blocked_deferred_and_stale_generation_listings_are_protected
     original_future_next = _load(clean_db_engine, deferred_id).next_attempt_at
     assert (
         uow.defer_auto_approved_listing(
+            expected_failure_count=0, expected_next_attempt_at=None,
             listing_id=published_id, expected_retry_generation=0, defer_ms=500
         )
         is False
     )
     assert (
         uow.defer_auto_approved_listing(
+            expected_failure_count=0, expected_next_attempt_at=None,
             listing_id=blocked_id, expected_retry_generation=0, defer_ms=500
         )
         is False
     )
     assert (
         uow.defer_auto_approved_listing(
+            expected_failure_count=0, expected_next_attempt_at=None,
             listing_id=deferred_id, expected_retry_generation=0, defer_ms=500
         )
         is False
     )
     assert (
         uow.defer_auto_approved_listing(
+            expected_failure_count=0, expected_next_attempt_at=None,
             listing_id=stale_gen_id, expected_retry_generation=2, defer_ms=500
         )
         is False
@@ -980,7 +986,7 @@ def test_persistent_item_specific_recovery_error_does_not_starve_pending_or_heal
 
                 def _fail_poisoned(**kwargs):
                     if kwargs["listing_id"] == poisoned_id:
-                        raise RuntimeError("Persistent item-specific publish failure")
+                        raise ModerationFactError("Persistent item-specific publish failure")
                     return orig_persist(**kwargs)
 
                 tx.persist_publication = _fail_poisoned  # type: ignore[method-assign]
@@ -997,7 +1003,6 @@ def test_persistent_item_specific_recovery_error_does_not_starve_pending_or_heal
     )
     service = AutomatedModerationService(
         _PoisonedItemUoW(worker_engine),
-        failure_defer_ms=1000,
     )
     pool = ModerationWorkerPool(
         service,

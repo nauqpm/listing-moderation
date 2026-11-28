@@ -32,7 +32,6 @@ class Settings(BaseSettings):
     worker_poll_interval_ms: int = Field(default=200, ge=10, le=60000)
     worker_contention_defer_min_ms: int = Field(default=100, ge=10, le=10000)
     worker_contention_defer_max_ms: int = Field(default=300, ge=10, le=10000)
-    worker_failure_defer_ms: int = Field(default=1000, ge=50, le=60000)
     worker_error_backoff_ms: int = Field(default=1000, ge=50, le=60000)
     worker_max_error_backoff_ms: int = Field(default=30000, ge=100, le=300000)
     worker_shutdown_timeout_seconds: float = Field(default=15.0, ge=0.5, le=120.0)

@@ -474,24 +474,28 @@ def test_non_published_blocked_deferred_and_stale_generation_rows_are_protected(
 
     assert (
         uow.defer_published_listing(
+            expected_failure_count=0, expected_next_attempt_at=None,
             listing_id=eligible_id, expected_retry_generation=4, defer_ms=500, ttl_seconds=60
         )
         is False
     )
     assert (
         uow.defer_published_listing(
+            expected_failure_count=0, expected_next_attempt_at=None,
             listing_id=eligible_id, expected_retry_generation=5, defer_ms=500, ttl_seconds=3600
         )
         is False
     )
     assert (
         uow.defer_published_listing(
+            expected_failure_count=0, expected_next_attempt_at=None,
             listing_id=blocked_id, expected_retry_generation=0, defer_ms=500, ttl_seconds=60
         )
         is False
     )
     assert (
         uow.defer_published_listing(
+            expected_failure_count=0, expected_next_attempt_at=None,
             listing_id=deferred_id, expected_retry_generation=0, defer_ms=500, ttl_seconds=60
         )
         is False

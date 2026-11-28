@@ -96,6 +96,7 @@ class _FakeExpiryUoW:
         self.tx_count = 0
         self.commit_count = 0
         self.rollback_count = 0
+        self.failure_calls: list[dict[str, Any]] = []
         self.deferred_published: list[tuple[UUID, int, int]] = []
 
     @contextmanager
@@ -110,6 +111,11 @@ class _FakeExpiryUoW:
             raise self.commit_error
         self.commit_count += 1
 
+    def record_item_failure(self, **kwargs: Any) -> bool:
+        assert self.rollback_count > 0
+        self.failure_calls.append(kwargs)
+        return True
+
     def defer_published_listing(
         self,
         *,
@@ -117,6 +123,7 @@ class _FakeExpiryUoW:
         expected_retry_generation: int,
         defer_ms: int,
         ttl_seconds: int,
+        **observed: Any,
     ) -> bool:
         self.deferred_published.append((listing_id, expected_retry_generation, defer_ms))
         return True
@@ -190,6 +197,7 @@ def test_expiry_sql_builders_enforce_locking_clock_projection_and_guards() -> No
 
     defer_sql = _compile_pg(
         build_defer_published_listing_query(
+            expected_failure_count=0, expected_next_attempt_at=None,
             listing_id=uuid4(),
             expected_retry_generation=2,
             defer_ms=200,
@@ -197,7 +205,7 @@ def test_expiry_sql_builders_enforce_locking_clock_projection_and_guards() -> No
         )
     )
     assert "make_interval" in defer_sql
-    assert "failure_count" not in defer_sql
+    assert "listings.failure_count =" in defer_sql
     assert "listings.published_at IS NOT NULL" in defer_sql
     assert "listings.expired_at IS NULL" in defer_sql
     assert "listings.processing_blocked_at IS NULL" in defer_sql
@@ -283,16 +291,17 @@ def test_expire_next_published_contention_item_failure_and_systemic_error_handli
     fact_uow = _FakeExpiryUoW(
         _FakeExpiryTx(claimed=claimed, lock_error=ModerationFactError("missing seller"))
     )
-    fact_res = AutomatedModerationService(fact_uow, failure_defer_ms=900).expire_next_published(
+    fact_res = AutomatedModerationService(fact_uow).expire_next_published(
         ttl_seconds=60
     )
     assert fact_res == ModerationPassResult(
         status=ModerationPassStatus.DEFERRED_FAILURE,
         listing_id=listing_id,
-        defer_ms=900,
+        defer_ms=1000,
     )
     assert fact_uow.rollback_count == 1
-    assert fact_uow.deferred_published == [(listing_id, 2, 900)]
+    assert fact_uow.deferred_published == []
+    assert fact_uow.failure_calls[0]["phase"] is ListingStatus.PUBLISHED
 
     # Systemic DB errors and unexpected post-claim errors propagate without deferring.
     for exc_type in (DatabaseUnavailableError, DatabaseInternalError, RuntimeError):

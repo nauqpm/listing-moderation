@@ -251,6 +251,7 @@ class _FakeModerationUoW:
         self.tx_count = 0
         self.commit_count = 0
         self.rollback_count = 0
+        self.failure_calls: list[dict[str, Any]] = []
         self.committed = False
         self.rolled_back = False
         self.deferred_calls: list[tuple[UUID, int, int]] = []
@@ -275,12 +276,18 @@ class _FakeModerationUoW:
         self.committed = True
         self.commit_count += 1
 
+    def record_item_failure(self, **kwargs: Any) -> bool:
+        assert self.rollback_count > 0
+        self.failure_calls.append(kwargs)
+        return True
+
     def defer_pending_listing(
         self,
         *,
         listing_id: UUID,
         expected_retry_generation: int,
         defer_ms: int,
+        **observed: Any,
     ) -> bool:
         self.deferred_calls.append((listing_id, expected_retry_generation, defer_ms))
         return True
@@ -291,6 +298,7 @@ class _FakeModerationUoW:
         listing_id: UUID,
         expected_retry_generation: int,
         defer_ms: int,
+        **observed: Any,
     ) -> bool:
         self.deferred_auto_approved_calls.append((listing_id, expected_retry_generation, defer_ms))
         return True
@@ -346,13 +354,14 @@ def test_sql_builders_enforce_locking_projection_and_guard_invariants() -> None:
 
     defer_sql = _compile_pg(
         build_defer_pending_listing_query(
+            expected_failure_count=0, expected_next_attempt_at=None,
             listing_id=uuid4(),
             expected_retry_generation=2,
             defer_ms=200,
         )
     )
     assert "make_interval" in defer_sql
-    assert "failure_count" not in defer_sql
+    assert "listings.failure_count =" in defer_sql
     assert "listings.automated_outcome IS NULL" in defer_sql
     assert "listings.automated_reasons IS NULL" in defer_sql
     assert "listings.automated_decided_at IS NULL" in defer_sql
@@ -407,13 +416,14 @@ def test_sql_builders_enforce_locking_projection_and_guard_invariants() -> None:
 
     pub_defer_sql = _compile_pg(
         build_defer_auto_approved_listing_query(
+            expected_failure_count=0, expected_next_attempt_at=None,
             listing_id=uuid4(),
             expected_retry_generation=2,
             defer_ms=1000,
         )
     )
     assert "make_interval" in pub_defer_sql
-    assert "failure_count" not in pub_defer_sql
+    assert "listings.failure_count =" in pub_defer_sql
     assert "listings.status =" in pub_defer_sql
     assert "listings.published_at IS NULL" in pub_defer_sql
     assert "listings.processing_blocked_at IS NULL" in pub_defer_sql
@@ -498,26 +508,24 @@ def test_immediate_publication_skipped_when_moderation_commit_is_uncertain() -> 
     assert f"claim_publish_by_id:{listing.id}" not in tx.calls
 
 
-def test_immediate_publication_failure_preserves_approval_and_defers_on_unexpected() -> None:
+def test_immediate_publication_failure_preserves_approval_and_propagates_unexpected() -> None:
     listing = _sample_listing()
     tx = _FakeModerationTx(
         claimed=ClaimedPendingListing(listing=listing, retry_generation=2),
         publish_persist_error=RuntimeError("simulated publish rollback"),
     )
     uow = _FakeModerationUoW(tx)
-    service = AutomatedModerationService(uow, failure_defer_ms=1000)
+    service = AutomatedModerationService(uow)
 
-    result = service.process_next_pending()
+    with pytest.raises(RuntimeError):
+        service.process_next_pending()
 
-    assert result.status is ModerationPassStatus.PROCESSED
-    assert result.listing_id == listing.id
-    assert result.listing_status is ListingStatus.AUTO_APPROVED
-    assert result.outcome is AutomatedOutcome.APPROVED
     assert uow.tx_count == 2
     assert uow.commit_count == 1
     assert uow.rollback_count == 1
     assert uow.deferred_calls == []
-    assert uow.deferred_auto_approved_calls == [(listing.id, 2, 1000)]
+    assert uow.deferred_auto_approved_calls == []
+    assert uow.failure_calls == []
 
 
 def test_immediate_publication_handles_already_claimed_or_published_safely() -> None:
@@ -596,24 +604,18 @@ def test_recover_next_auto_approved_idle_and_db_unavailable_do_not_defer() -> No
         AutomatedModerationService(uow_pre_claim).recover_next_auto_approved()
     assert uow_pre_claim.deferred_auto_approved_calls == []
 
-    # Post-claim DatabaseInternalError is isolated to that item: deferred and returned cleanly.
+    # Post-claim DatabaseInternalError remains systemic.
     tx_post_claim = _FakeModerationTx(
         claimed=None,
         claimed_auto_approved=ClaimedAutoApprovedListing(listing_id=listing_id, retry_generation=3),
         publish_persist_error=DatabaseInternalError(),
     )
     uow_post_claim = _FakeModerationUoW(tx_post_claim)
-    post_res = AutomatedModerationService(
-        uow_post_claim, failure_defer_ms=750
-    ).recover_next_auto_approved()
-    assert post_res == PublicationPassResult(
-        status=PublicationPassStatus.DEFERRED_FAILURE,
-        listing_id=listing_id,
-        defer_ms=750,
-    )
+    with pytest.raises(DatabaseInternalError):
+        AutomatedModerationService(uow_post_claim).recover_next_auto_approved()
     assert uow_post_claim.rollback_count == 1
-    assert uow_post_claim.deferred_calls == []
-    assert uow_post_claim.deferred_auto_approved_calls == [(listing_id, 3, 750)]
+    assert uow_post_claim.deferred_auto_approved_calls == []
+    assert uow_post_claim.failure_calls == []
 
 
 def test_r3_duplicate_after_seller_lock_persists_auto_rejected() -> None:
@@ -669,19 +671,20 @@ def test_missing_reference_facts_roll_back_and_defer_without_approving() -> None
         category=ModerationFactError("Missing category"),
     )
     uow = _FakeModerationUoW(tx)
-    service = AutomatedModerationService(uow, failure_defer_ms=1200)
+    service = AutomatedModerationService(uow)
 
     result = service.process_next_pending()
 
     assert result == ModerationPassResult(
         status=ModerationPassStatus.DEFERRED_FAILURE,
         listing_id=listing.id,
-        defer_ms=1200,
+        defer_ms=1000,
     )
     assert uow.rolled_back is True
     assert uow.committed is False
     assert tx.persisted_args is None
-    assert uow.deferred_calls == [(listing.id, 1, 1200)]
+    assert uow.deferred_calls == []
+    assert uow.failure_calls[0]["phase"] is ListingStatus.PENDING
 
 
 def test_stale_write_returns_stale_status_without_error() -> None:
