@@ -4,6 +4,7 @@ import logging
 import random
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 from enum import StrEnum
 from uuid import UUID
 
@@ -13,7 +14,9 @@ from listing_moderation.application.errors import (
     DatabaseUnavailableError,
 )
 from listing_moderation.application.ports import (
+    AutomatedModerationTransaction,
     AutomatedModerationUnitOfWork,
+    ClaimedAutoApprovedListing,
     ClaimedPendingListing,
 )
 from listing_moderation.domain.listings import AutomatedOutcome, ListingStatus
@@ -57,6 +60,26 @@ class ModerationPassResult:
     defer_ms: int | None = None
 
 
+class PublicationPassStatus(StrEnum):
+    """Outcome of a single automated publication or recovery pass."""
+
+    IDLE = "idle"
+    PUBLISHED = "published"
+    NOT_ELIGIBLE = "not_eligible"
+    STALE_WRITE = "stale_write"
+    DEFERRED_FAILURE = "deferred_failure"
+
+
+@dataclass(frozen=True, slots=True)
+class PublicationPassResult:
+    """Structured result of attempting to publish one eligible auto_approved listing."""
+
+    status: PublicationPassStatus
+    listing_id: UUID | None = None
+    published_at: datetime | None = None
+    defer_ms: int | None = None
+
+
 def outcome_to_listing_status(outcome: AutomatedOutcome) -> ListingStatus:
     """Map an AutomatedOutcome to its persisted post-moderation ListingStatus."""
     return _OUTCOME_TO_STATUS[outcome]
@@ -88,6 +111,8 @@ class AutomatedModerationService:
         4. If R1 clears, lock and load the seller (FOR NO KEY UPDATE NOWAIT), load the
            category, execute a fresh non-locking active duplicate SELECT, and run Stage 2.
         5. Atomically persist the decision via a guarded UPDATE and commit.
+        6. Only after confirmed commit of auto_approved, immediately attempt publication
+           of that specific listing in a separate READ COMMITTED transaction.
         """
         claimed: ClaimedPendingListing | None = None
         try:
@@ -179,9 +204,107 @@ class AutomatedModerationService:
                 listing_id=claimed.listing.id,
             )
 
+        final_status = persisted.status
+        if persisted.status is ListingStatus.AUTO_APPROVED:
+            publication = self.publish_auto_approved(
+                listing_id=persisted.listing_id,
+                expected_retry_generation=claimed.retry_generation,
+            )
+            if publication.status is PublicationPassStatus.PUBLISHED:
+                final_status = ListingStatus.PUBLISHED
+
         return ModerationPassResult(
             status=ModerationPassStatus.PROCESSED,
             listing_id=persisted.listing_id,
-            listing_status=persisted.status,
+            listing_status=final_status,
             outcome=persisted.outcome,
+        )
+
+    def publish_auto_approved(
+        self,
+        *,
+        listing_id: UUID,
+        expected_retry_generation: int | None = None,
+    ) -> PublicationPassResult:
+        """Attempt immediate publication of one specific eligible auto_approved listing."""
+        return self._execute_publication(
+            claim_fn=lambda tx: tx.claim_auto_approved_listing_by_id(
+                listing_id=listing_id,
+                expected_retry_generation=expected_retry_generation,
+            ),
+            empty_status=PublicationPassStatus.NOT_ELIGIBLE,
+            requested_listing_id=listing_id,
+        )
+
+    def recover_next_auto_approved(self) -> PublicationPassResult:
+        """Claim and publish the oldest eligible auto_approved listing for crash recovery."""
+        return self._execute_publication(
+            claim_fn=lambda tx: tx.claim_next_auto_approved_listing(),
+            empty_status=PublicationPassStatus.IDLE,
+        )
+
+    def _execute_publication(
+        self,
+        *,
+        claim_fn: Callable[[AutomatedModerationTransaction], ClaimedAutoApprovedListing | None],
+        empty_status: PublicationPassStatus,
+        requested_listing_id: UUID | None = None,
+    ) -> PublicationPassResult:
+        """Execute a separate READ COMMITTED publication transaction without seller locking."""
+        claimed: ClaimedAutoApprovedListing | None = None
+        try:
+            with self._uow.transaction() as tx:
+                claimed = claim_fn(tx)
+                if claimed is None:
+                    return PublicationPassResult(
+                        status=empty_status,
+                        listing_id=requested_listing_id,
+                    )
+                persisted = tx.persist_publication(
+                    listing_id=claimed.listing_id,
+                    expected_retry_generation=claimed.retry_generation,
+                )
+        except DatabaseUnavailableError:
+            raise
+        except Exception as exc:
+            if claimed is None:
+                raise
+            logger.warning(
+                "Automated publication failed after claim; deferring listing: "
+                "listing_id=%s error_type=%s",
+                claimed.listing_id,
+                type(exc).__name__,
+            )
+            try:
+                self._uow.defer_auto_approved_listing(
+                    listing_id=claimed.listing_id,
+                    expected_retry_generation=claimed.retry_generation,
+                    defer_ms=self._failure_defer_ms,
+                )
+            except DatabaseUnavailableError:
+                raise
+            except Exception as defer_exc:
+                logger.warning(
+                    "Failed to defer auto_approved listing after error: "
+                    "listing_id=%s error_type=%s",
+                    claimed.listing_id,
+                    type(defer_exc).__name__,
+                )
+                raise exc from None
+            return PublicationPassResult(
+                status=PublicationPassStatus.DEFERRED_FAILURE,
+                listing_id=claimed.listing_id,
+                defer_ms=self._failure_defer_ms,
+            )
+
+        if persisted is None:
+            return PublicationPassResult(
+                status=PublicationPassStatus.STALE_WRITE,
+                listing_id=claimed.listing_id,
+            )
+
+        return PublicationPassResult(
+            status=PublicationPassStatus.PUBLISHED,
+            listing_id=persisted.listing_id,
+            published_at=persisted.published_at,
         )

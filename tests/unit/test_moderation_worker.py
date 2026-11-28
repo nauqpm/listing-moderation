@@ -18,22 +18,30 @@ from listing_moderation.adapters.inbound.worker import (
 )
 from listing_moderation.adapters.outbound.postgres.moderation import (
     build_active_duplicates_query,
+    build_claim_auto_approved_listing_by_id_query,
+    build_claim_next_auto_approved_listing_query,
     build_claim_pending_listing_query,
+    build_defer_auto_approved_listing_query,
     build_defer_pending_listing_query,
     build_lock_seller_query,
     build_persist_automated_decision_query,
+    build_persist_publication_query,
 )
 from listing_moderation.application.errors import DatabaseInternalError, DatabaseUnavailableError
 from listing_moderation.application.moderation import (
     AutomatedModerationService,
     ModerationPassResult,
     ModerationPassStatus,
+    PublicationPassResult,
+    PublicationPassStatus,
     SellerLockContentionError,
     outcome_to_listing_status,
 )
 from listing_moderation.application.ports import (
+    ClaimedAutoApprovedListing,
     ClaimedPendingListing,
     PersistedAutomatedDecision,
+    PersistedPublication,
 )
 from listing_moderation.config import Settings
 from listing_moderation.domain.listings import AutomatedOutcome, DuplicateIdentity, ListingStatus
@@ -98,6 +106,11 @@ class _FakeModerationTx:
         duplicate_check: DuplicateCheckResult | Exception | None = None,
         persist_returns_none: bool = False,
         persist_error: Exception | None = None,
+        claimed_auto_approved: ClaimedAutoApprovedListing | None = None,
+        auto_claim_for_published: bool = True,
+        publish_returns_none: bool = False,
+        publish_claim_error: Exception | None = None,
+        publish_persist_error: Exception | None = None,
     ) -> None:
         self.claimed = claimed
         self.banned_keywords = banned_keywords
@@ -108,8 +121,14 @@ class _FakeModerationTx:
         )
         self.persist_returns_none = persist_returns_none
         self.persist_error = persist_error
+        self.claimed_auto_approved = claimed_auto_approved
+        self.auto_claim_for_published = auto_claim_for_published
+        self.publish_returns_none = publish_returns_none
+        self.publish_claim_error = publish_claim_error
+        self.publish_persist_error = publish_persist_error
         self.calls: list[str] = []
         self.persisted_args: dict[str, Any] | None = None
+        self.published_args: dict[str, Any] | None = None
 
     def claim_next_pending_listing(self) -> ClaimedPendingListing | None:
         self.calls.append("claim")
@@ -170,25 +189,91 @@ class _FakeModerationTx:
             decided_at=datetime.now(UTC),
         )
 
+    def claim_auto_approved_listing_by_id(
+        self,
+        *,
+        listing_id: UUID,
+        expected_retry_generation: int | None = None,
+    ) -> ClaimedAutoApprovedListing | None:
+        self.calls.append(f"claim_publish_by_id:{listing_id}")
+        if self.publish_claim_error is not None:
+            raise self.publish_claim_error
+        if self.claimed_auto_approved is not None:
+            return self.claimed_auto_approved
+        if not self.auto_claim_for_published:
+            return None
+        return ClaimedAutoApprovedListing(
+            listing_id=listing_id,
+            retry_generation=expected_retry_generation or 0,
+        )
+
+    def claim_next_auto_approved_listing(self) -> ClaimedAutoApprovedListing | None:
+        self.calls.append("claim_publish_recovery")
+        if self.publish_claim_error is not None:
+            raise self.publish_claim_error
+        return self.claimed_auto_approved
+
+    def persist_publication(
+        self,
+        *,
+        listing_id: UUID,
+        expected_retry_generation: int,
+    ) -> PersistedPublication | None:
+        self.calls.append(f"persist_publish:{listing_id}")
+        self.published_args = {
+            "listing_id": listing_id,
+            "expected_retry_generation": expected_retry_generation,
+        }
+        if self.publish_persist_error is not None:
+            raise self.publish_persist_error
+        if self.publish_returns_none:
+            return None
+        return PersistedPublication(
+            listing_id=listing_id,
+            status=ListingStatus.PUBLISHED,
+            published_at=datetime.now(UTC),
+        )
+
 
 class _FakeModerationUoW:
-    def __init__(self, tx: _FakeModerationTx, *, commit_error: Exception | None = None) -> None:
+    def __init__(
+        self,
+        tx: _FakeModerationTx,
+        *,
+        commit_error: Exception | None = None,
+        second_tx_commit_error: Exception | None = None,
+        second_tx_open_error: Exception | None = None,
+    ) -> None:
         self.tx = tx
         self.commit_error = commit_error
+        self.second_tx_commit_error = second_tx_commit_error
+        self.second_tx_open_error = second_tx_open_error
+        self.tx_count = 0
+        self.commit_count = 0
+        self.rollback_count = 0
         self.committed = False
         self.rolled_back = False
         self.deferred_calls: list[tuple[UUID, int, int]] = []
+        self.deferred_auto_approved_calls: list[tuple[UUID, int, int]] = []
 
     @contextmanager
     def transaction(self):
+        self.tx_count += 1
+        current_tx = self.tx_count
+        if current_tx == 2 and self.second_tx_open_error is not None:
+            raise self.second_tx_open_error
         try:
             yield self.tx
         except Exception:
             self.rolled_back = True
+            self.rollback_count += 1
             raise
-        if self.commit_error is not None:
+        if current_tx == 1 and self.commit_error is not None:
             raise self.commit_error
+        if current_tx == 2 and self.second_tx_commit_error is not None:
+            raise self.second_tx_commit_error
         self.committed = True
+        self.commit_count += 1
 
     def defer_pending_listing(
         self,
@@ -198,6 +283,16 @@ class _FakeModerationUoW:
         defer_ms: int,
     ) -> bool:
         self.deferred_calls.append((listing_id, expected_retry_generation, defer_ms))
+        return True
+
+    def defer_auto_approved_listing(
+        self,
+        *,
+        listing_id: UUID,
+        expected_retry_generation: int,
+        defer_ms: int,
+    ) -> bool:
+        self.deferred_auto_approved_calls.append((listing_id, expected_retry_generation, defer_ms))
         return True
 
 
@@ -265,6 +360,66 @@ def test_sql_builders_enforce_locking_projection_and_guard_invariants() -> None:
     assert "listings.retry_generation =" in defer_sql
     assert "next_attempt_at IS NULL OR listings.next_attempt_at <= now()" in defer_sql
 
+    pub_claim_id_sql = _compile_pg(
+        build_claim_auto_approved_listing_by_id_query(
+            listing_id=uuid4(),
+            expected_retry_generation=2,
+        )
+    )
+    assert "submission_payload" not in pub_claim_id_sql
+    assert "sellers" not in pub_claim_id_sql
+    assert "FOR UPDATE SKIP LOCKED" in pub_claim_id_sql
+    assert "listings.status =" in pub_claim_id_sql
+    assert "listings.automated_outcome =" in pub_claim_id_sql
+    assert "listings.human_outcome IS NULL" in pub_claim_id_sql
+    assert "listings.published_at IS NULL" in pub_claim_id_sql
+    assert "listings.expired_at IS NULL" in pub_claim_id_sql
+    assert "listings.processing_blocked_at IS NULL" in pub_claim_id_sql
+    assert "listings.retry_generation =" in pub_claim_id_sql
+    assert "next_attempt_at IS NULL OR listings.next_attempt_at <= now()" in pub_claim_id_sql
+
+    pub_recovery_sql = _compile_pg(build_claim_next_auto_approved_listing_query())
+    assert "submission_payload" not in pub_recovery_sql
+    assert "sellers" not in pub_recovery_sql
+    assert "FOR UPDATE SKIP LOCKED" in pub_recovery_sql
+    assert "ORDER BY listings.created_at ASC, listings.id ASC" in pub_recovery_sql
+    assert "LIMIT" in pub_recovery_sql
+    assert "listings.published_at IS NULL" in pub_recovery_sql
+    assert "listings.processing_blocked_at IS NULL" in pub_recovery_sql
+
+    pub_persist_sql = _compile_pg(
+        build_persist_publication_query(
+            listing_id=uuid4(),
+            expected_retry_generation=2,
+        )
+    )
+    assert "published_at=now()" in pub_persist_sql
+    assert "failure_count=" in pub_persist_sql
+    assert "next_attempt_at=" in pub_persist_sql
+    assert "last_error_code=" in pub_persist_sql
+    assert "last_failed_at=" in pub_persist_sql
+    assert "automated_outcome=" not in pub_persist_sql
+    assert "automated_reasons=" not in pub_persist_sql
+    assert "automated_decided_at=" not in pub_persist_sql
+    assert "listings.status =" in pub_persist_sql
+    assert "listings.retry_generation =" in pub_persist_sql
+    assert "listings.published_at IS NULL" in pub_persist_sql
+
+    pub_defer_sql = _compile_pg(
+        build_defer_auto_approved_listing_query(
+            listing_id=uuid4(),
+            expected_retry_generation=2,
+            defer_ms=1000,
+        )
+    )
+    assert "make_interval" in pub_defer_sql
+    assert "failure_count" not in pub_defer_sql
+    assert "listings.status =" in pub_defer_sql
+    assert "listings.published_at IS NULL" in pub_defer_sql
+    assert "listings.processing_blocked_at IS NULL" in pub_defer_sql
+    assert "listings.retry_generation =" in pub_defer_sql
+    assert "next_attempt_at IS NULL OR listings.next_attempt_at <= now()" in pub_defer_sql
+
 
 @pytest.mark.parametrize(
     ("outcome", "expected_status"),
@@ -296,7 +451,7 @@ def test_r1_rejection_persists_without_seller_lock_category_or_duplicate_lookup(
     assert uow.deferred_calls == []
 
 
-def test_r1_clear_executes_staged_lock_order_and_persists_approved() -> None:
+def test_r1_clear_executes_staged_lock_order_and_immediately_publishes_in_separate_tx() -> None:
     listing = _sample_listing()
     tx = _FakeModerationTx(claimed=ClaimedPendingListing(listing=listing, retry_generation=3))
     uow = _FakeModerationUoW(tx)
@@ -305,7 +460,7 @@ def test_r1_clear_executes_staged_lock_order_and_persists_approved() -> None:
     result = service.process_next_pending()
 
     assert result.status is ModerationPassStatus.PROCESSED
-    assert result.listing_status is ListingStatus.AUTO_APPROVED
+    assert result.listing_status is ListingStatus.PUBLISHED
     assert result.outcome is AutomatedOutcome.APPROVED
     assert tx.calls == [
         "claim",
@@ -314,10 +469,151 @@ def test_r1_clear_executes_staged_lock_order_and_persists_approved() -> None:
         "category:c-phones",
         f"duplicates:{listing.id}",
         "persist:auto_approved",
+        f"claim_publish_by_id:{listing.id}",
+        f"persist_publish:{listing.id}",
     ]
     assert tx.persisted_args is not None
     assert tx.persisted_args["expected_retry_generation"] == 3
+    assert tx.published_args == {
+        "listing_id": listing.id,
+        "expected_retry_generation": 3,
+    }
+    assert uow.tx_count == 2
+    assert uow.commit_count == 2
     assert uow.committed is True
+
+
+def test_immediate_publication_skipped_when_moderation_commit_is_uncertain() -> None:
+    listing = _sample_listing()
+    tx = _FakeModerationTx(claimed=ClaimedPendingListing(listing=listing, retry_generation=0))
+    uow = _FakeModerationUoW(tx, commit_error=DatabaseUnavailableError())
+    service = AutomatedModerationService(uow)
+
+    with pytest.raises(DatabaseUnavailableError):
+        service.process_next_pending()
+
+    assert uow.tx_count == 1
+    assert uow.commit_count == 0
+    assert tx.published_args is None
+    assert f"claim_publish_by_id:{listing.id}" not in tx.calls
+
+
+def test_immediate_publication_failure_preserves_approval_and_defers_on_unexpected() -> None:
+    listing = _sample_listing()
+    tx = _FakeModerationTx(
+        claimed=ClaimedPendingListing(listing=listing, retry_generation=2),
+        publish_persist_error=RuntimeError("simulated publish rollback"),
+    )
+    uow = _FakeModerationUoW(tx)
+    service = AutomatedModerationService(uow, failure_defer_ms=1000)
+
+    result = service.process_next_pending()
+
+    assert result.status is ModerationPassStatus.PROCESSED
+    assert result.listing_id == listing.id
+    assert result.listing_status is ListingStatus.AUTO_APPROVED
+    assert result.outcome is AutomatedOutcome.APPROVED
+    assert uow.tx_count == 2
+    assert uow.commit_count == 1
+    assert uow.rollback_count == 1
+    assert uow.deferred_calls == []
+    assert uow.deferred_auto_approved_calls == [(listing.id, 2, 1000)]
+
+
+def test_immediate_publication_handles_already_claimed_or_published_safely() -> None:
+    listing = _sample_listing()
+    tx = _FakeModerationTx(
+        claimed=ClaimedPendingListing(listing=listing, retry_generation=1),
+        auto_claim_for_published=False,
+    )
+    uow = _FakeModerationUoW(tx)
+    service = AutomatedModerationService(uow)
+
+    result = service.process_next_pending()
+
+    assert result.status is ModerationPassStatus.PROCESSED
+    assert result.listing_status is ListingStatus.AUTO_APPROVED
+    assert result.outcome is AutomatedOutcome.APPROVED
+    assert uow.tx_count == 2
+    assert uow.commit_count == 2
+    assert tx.published_args is None
+    assert uow.deferred_auto_approved_calls == []
+
+
+def test_recover_next_auto_approved_publishes_without_seller_lock_or_rules() -> None:
+    listing_id = uuid4()
+    tx = _FakeModerationTx(
+        claimed=None,
+        claimed_auto_approved=ClaimedAutoApprovedListing(
+            listing_id=listing_id,
+            retry_generation=4,
+        ),
+    )
+    uow = _FakeModerationUoW(tx)
+    service = AutomatedModerationService(uow)
+
+    result = service.recover_next_auto_approved()
+
+    assert result.status is PublicationPassStatus.PUBLISHED
+    assert result.listing_id == listing_id
+    assert result.published_at is not None
+    assert tx.calls == ["claim_publish_recovery", f"persist_publish:{listing_id}"]
+    assert tx.published_args == {
+        "listing_id": listing_id,
+        "expected_retry_generation": 4,
+    }
+    assert uow.tx_count == 1
+    assert uow.commit_count == 1
+
+
+def test_recover_next_auto_approved_idle_and_db_unavailable_do_not_defer() -> None:
+    tx_idle = _FakeModerationTx(claimed=None, claimed_auto_approved=None)
+    uow_idle = _FakeModerationUoW(tx_idle)
+    assert (
+        AutomatedModerationService(uow_idle).recover_next_auto_approved().status
+        is PublicationPassStatus.IDLE
+    )
+
+    listing_id = uuid4()
+    tx_err = _FakeModerationTx(
+        claimed=None,
+        claimed_auto_approved=ClaimedAutoApprovedListing(listing_id=listing_id, retry_generation=0),
+        publish_persist_error=DatabaseUnavailableError(),
+    )
+    uow_err = _FakeModerationUoW(tx_err)
+    with pytest.raises(DatabaseUnavailableError):
+        AutomatedModerationService(uow_err).recover_next_auto_approved()
+    assert uow_err.rollback_count == 1
+    assert uow_err.deferred_auto_approved_calls == []
+
+    # Pre-claim DatabaseInternalError is systemic (no item claimed) and propagates without deferral.
+    tx_pre_claim = _FakeModerationTx(
+        claimed=None,
+        publish_claim_error=DatabaseInternalError(),
+    )
+    uow_pre_claim = _FakeModerationUoW(tx_pre_claim)
+    with pytest.raises(DatabaseInternalError):
+        AutomatedModerationService(uow_pre_claim).recover_next_auto_approved()
+    assert uow_pre_claim.deferred_auto_approved_calls == []
+
+    # Post-claim DatabaseInternalError is isolated to that item: deferred and returned cleanly.
+    tx_post_claim = _FakeModerationTx(
+        claimed=None,
+        claimed_auto_approved=ClaimedAutoApprovedListing(listing_id=listing_id, retry_generation=3),
+        publish_persist_error=DatabaseInternalError(),
+    )
+    uow_post_claim = _FakeModerationUoW(tx_post_claim)
+    post_res = AutomatedModerationService(
+        uow_post_claim, failure_defer_ms=750
+    ).recover_next_auto_approved()
+    assert post_res == PublicationPassResult(
+        status=PublicationPassStatus.DEFERRED_FAILURE,
+        listing_id=listing_id,
+        defer_ms=750,
+    )
+    assert uow_post_claim.rollback_count == 1
+    assert uow_post_claim.deferred_calls == []
+    assert uow_post_claim.deferred_auto_approved_calls == [(listing_id, 3, 750)]
 
 
 def test_r3_duplicate_after_seller_lock_persists_auto_rejected() -> None:
@@ -448,6 +744,9 @@ def test_backoff_computation_and_worker_pool_lifecycle() -> None:
     processed_event = threading.Event()
 
     class _StubService:
+        def recover_next_auto_approved(self) -> PublicationPassResult:
+            return PublicationPassResult(status=PublicationPassStatus.IDLE)
+
         def process_next_pending(self) -> ModerationPassResult:
             nonlocal call_count
             with lock:
@@ -484,6 +783,9 @@ def test_worker_pool_stops_claiming_new_work_after_stop_signal_while_finishing_i
     calls = 0
 
     class _SlowService:
+        def recover_next_auto_approved(self) -> PublicationPassResult:
+            return PublicationPassResult(status=PublicationPassStatus.IDLE)
+
         def process_next_pending(self) -> ModerationPassResult:
             nonlocal calls
             calls += 1
@@ -515,6 +817,9 @@ def test_worker_exception_logs_omit_sensitive_details(caplog: pytest.LogCaptureF
     seen_event = threading.Event()
 
     class _ExplodingService:
+        def recover_next_auto_approved(self) -> PublicationPassResult:
+            return PublicationPassResult(status=PublicationPassStatus.IDLE)
+
         def process_next_pending(self) -> ModerationPassResult:
             seen_event.set()
             raise RuntimeError(f"DETAIL: {secret_sentinel} title={title_sentinel}")
@@ -538,3 +843,133 @@ def test_worker_exception_logs_omit_sensitive_details(caplog: pytest.LogCaptureF
     assert "RuntimeError" in combined
     assert secret_sentinel not in combined
     assert title_sentinel not in combined
+
+
+def test_worker_cycle_runs_recovery_before_pending_without_starving_pending() -> None:
+    events: list[str] = []
+    done = threading.Event()
+
+    class _FairCycleService:
+        def recover_next_auto_approved(self) -> PublicationPassResult:
+            events.append("recover")
+            return PublicationPassResult(
+                status=PublicationPassStatus.PUBLISHED,
+                listing_id=uuid4(),
+                published_at=datetime.now(UTC),
+            )
+
+        def process_next_pending(self) -> ModerationPassResult:
+            events.append("pending")
+            if len(events) >= 6:
+                done.set()
+            return ModerationPassResult(
+                status=ModerationPassStatus.PROCESSED,
+                listing_id=uuid4(),
+                listing_status=ListingStatus.PUBLISHED,
+                outcome=AutomatedOutcome.APPROVED,
+            )
+
+    pool = ModerationWorkerPool(
+        _FairCycleService(),  # type: ignore[arg-type]
+        concurrency=1,
+        poll_interval_ms=500,
+    )
+    pool.start()
+    try:
+        assert done.wait(timeout=2.0)
+    finally:
+        assert pool.stop(timeout=2.0) is True
+
+    # Under continuous recovery workload, each cycle executes recovery first, then pending.
+    assert events[:6] == ["recover", "pending", "recover", "pending", "recover", "pending"]
+
+
+def test_worker_pool_skips_pending_when_stop_requested_during_recovery() -> None:
+    in_recovery = threading.Event()
+    release = threading.Event()
+    pending_called = False
+
+    class _StopDuringRecoveryService:
+        def recover_next_auto_approved(self) -> PublicationPassResult:
+            in_recovery.set()
+            assert release.wait(timeout=2.0)
+            return PublicationPassResult(
+                status=PublicationPassStatus.PUBLISHED,
+                listing_id=uuid4(),
+                published_at=datetime.now(UTC),
+            )
+
+        def process_next_pending(self) -> ModerationPassResult:
+            nonlocal pending_called
+            pending_called = True
+            return ModerationPassResult(status=ModerationPassStatus.IDLE)
+
+    pool = ModerationWorkerPool(
+        _StopDuringRecoveryService(),  # type: ignore[arg-type]
+        concurrency=1,
+        poll_interval_ms=20,
+    )
+    pool.start()
+    try:
+        assert in_recovery.wait(timeout=2.0)
+        pool.request_stop()
+        release.set()
+        assert pool.join(timeout=2.0) is True
+    finally:
+        release.set()
+        pool.stop(timeout=2.0)
+
+    assert pending_called is False
+
+
+def test_worker_isolates_item_recovery_failure_from_pending_while_backing_off_systemic_db_error(
+) -> None:
+    events: list[str] = []
+    done = threading.Event()
+    recovery_attempts = 0
+
+    class _MixedRecoveryErrorService:
+        def recover_next_auto_approved(self) -> PublicationPassResult:
+            nonlocal recovery_attempts
+            recovery_attempts += 1
+            if recovery_attempts == 1:
+                # Item-specific failure: deferred, must NOT block pending moderation in same cycle.
+                events.append("recover_deferred_failure")
+                return PublicationPassResult(
+                    status=PublicationPassStatus.DEFERRED_FAILURE,
+                    listing_id=uuid4(),
+                    defer_ms=1000,
+                )
+            if recovery_attempts == 2:
+                # Systemic DB outage: must skip pending moderation and trigger slot backoff.
+                events.append("recover_db_unavailable")
+                raise DatabaseUnavailableError()
+            events.append("recover_idle")
+            return PublicationPassResult(status=PublicationPassStatus.IDLE)
+
+        def process_next_pending(self) -> ModerationPassResult:
+            events.append("pending")
+            if events.count("pending") >= 2:
+                done.set()
+            return ModerationPassResult(status=ModerationPassStatus.IDLE)
+
+    pool = ModerationWorkerPool(
+        _MixedRecoveryErrorService(),  # type: ignore[arg-type]
+        concurrency=1,
+        poll_interval_ms=20,
+        error_backoff_ms=20,
+        max_error_backoff_ms=40,
+    )
+    pool.start()
+    try:
+        assert done.wait(timeout=2.0)
+    finally:
+        assert pool.stop(timeout=2.0) is True
+
+    assert events[:4] == [
+        "recover_deferred_failure",
+        "pending",
+        "recover_db_unavailable",
+        "recover_idle",
+    ]
+    assert events[4] == "pending"

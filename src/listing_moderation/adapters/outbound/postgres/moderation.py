@@ -21,8 +21,10 @@ from listing_moderation.adapters.outbound.postgres.schema import (
 from listing_moderation.application.errors import ApplicationError
 from listing_moderation.application.moderation import SellerLockContentionError
 from listing_moderation.application.ports import (
+    ClaimedAutoApprovedListing,
     ClaimedPendingListing,
     PersistedAutomatedDecision,
+    PersistedPublication,
 )
 from listing_moderation.domain.listings import (
     ACTIVE_LISTING_STATUSES,
@@ -56,6 +58,12 @@ _MODERATION_CLAIM_COLUMNS = (
     listings_table.c.retry_generation,
 )
 
+# Minimal columns needed for publication; excludes payload, content, and seller/category refs.
+_PUBLICATION_CLAIM_COLUMNS = (
+    listings_table.c.id,
+    listings_table.c.retry_generation,
+)
+
 _ACTIVE_STATUS_VALUES: tuple[str, ...] = tuple(
     sorted(status.value for status in ACTIVE_LISTING_STATUSES)
 )
@@ -68,6 +76,26 @@ def _eligible_pending_predicates() -> tuple[Any, ...]:
         listings_table.c.automated_outcome.is_(None),
         listings_table.c.automated_reasons.is_(None),
         listings_table.c.automated_decided_at.is_(None),
+        listings_table.c.processing_blocked_at.is_(None),
+        or_(
+            listings_table.c.next_attempt_at.is_(None),
+            listings_table.c.next_attempt_at <= func.now(),
+        ),
+    )
+
+
+def _eligible_auto_approved_predicates() -> tuple[Any, ...]:
+    """Shared eligibility guards for auto_approved publication reads, writes, and deferrals."""
+    return (
+        listings_table.c.status == ListingStatus.AUTO_APPROVED.value,
+        listings_table.c.automated_outcome == AutomatedOutcome.APPROVED.value,
+        listings_table.c.automated_reasons.is_not(None),
+        listings_table.c.automated_decided_at.is_not(None),
+        listings_table.c.human_outcome.is_(None),
+        listings_table.c.human_reasons.is_(None),
+        listings_table.c.human_decided_at.is_(None),
+        listings_table.c.published_at.is_(None),
+        listings_table.c.expired_at.is_(None),
         listings_table.c.processing_blocked_at.is_(None),
         or_(
             listings_table.c.next_attempt_at.is_(None),
@@ -171,18 +199,14 @@ def build_persist_automated_decision_query(
     )
 
 
-def build_defer_pending_listing_query(
+def _build_defer_listing_query(
     *,
     listing_id: UUID,
     expected_retry_generation: int,
     defer_ms: int,
+    eligibility_predicates: tuple[Any, ...],
 ) -> Update:
-    """Build the guarded UPDATE deferring next_attempt_at using PostgreSQL database time.
-
-    Requires the row to still be pending, undecided, unblocked, at the expected
-    retry_generation, and currently eligible (next_attempt_at IS NULL or <= now()),
-    preventing stale defers from overwriting decisions or shortening newer schedules.
-    """
+    """Build a guarded UPDATE deferring next_attempt_at using PostgreSQL database time."""
     if defer_ms <= 0:
         raise ValueError("defer_ms must be a positive integer.")
     defer_seconds = defer_ms / 1000.0
@@ -191,12 +215,102 @@ def build_defer_pending_listing_query(
         .where(
             listings_table.c.id == listing_id,
             listings_table.c.retry_generation == expected_retry_generation,
-            *_eligible_pending_predicates(),
+            *eligibility_predicates,
         )
         .values(
             next_attempt_at=func.now() + func.make_interval(0, 0, 0, 0, 0, 0, defer_seconds),
         )
         .returning(listings_table.c.id)
+    )
+
+
+def build_defer_pending_listing_query(
+    *,
+    listing_id: UUID,
+    expected_retry_generation: int,
+    defer_ms: int,
+) -> Update:
+    """Build the guarded UPDATE deferring next_attempt_at for an eligible pending listing.
+
+    Requires the row to still be pending, undecided, unblocked, at the expected
+    retry_generation, and currently eligible (next_attempt_at IS NULL or <= now()),
+    preventing stale defers from overwriting decisions or shortening newer schedules.
+    """
+    return _build_defer_listing_query(
+        listing_id=listing_id,
+        expected_retry_generation=expected_retry_generation,
+        defer_ms=defer_ms,
+        eligibility_predicates=_eligible_pending_predicates(),
+    )
+
+
+def build_claim_auto_approved_listing_by_id_query(
+    *,
+    listing_id: UUID,
+    expected_retry_generation: int | None = None,
+) -> Select[Any]:
+    """Build the targeted lock query for immediate publication using FOR UPDATE SKIP LOCKED."""
+    predicates: list[Any] = [
+        listings_table.c.id == listing_id,
+        *_eligible_auto_approved_predicates(),
+    ]
+    if expected_retry_generation is not None:
+        predicates.append(listings_table.c.retry_generation == expected_retry_generation)
+    return select(*_PUBLICATION_CLAIM_COLUMNS).where(*predicates).with_for_update(skip_locked=True)
+
+
+def build_claim_next_auto_approved_listing_query() -> Select[Any]:
+    """Build the oldest-first publication recovery claim query using FOR UPDATE SKIP LOCKED."""
+    return (
+        select(*_PUBLICATION_CLAIM_COLUMNS)
+        .where(*_eligible_auto_approved_predicates())
+        .order_by(listings_table.c.created_at.asc(), listings_table.c.id.asc())
+        .limit(1)
+        .with_for_update(skip_locked=True)
+    )
+
+
+def build_persist_publication_query(
+    *,
+    listing_id: UUID,
+    expected_retry_generation: int,
+) -> Update:
+    """Build the guarded atomic UPDATE transitioning auto_approved -> published."""
+    return (
+        update(listings_table)
+        .where(
+            listings_table.c.id == listing_id,
+            listings_table.c.retry_generation == expected_retry_generation,
+            *_eligible_auto_approved_predicates(),
+        )
+        .values(
+            status=ListingStatus.PUBLISHED.value,
+            published_at=func.now(),
+            failure_count=0,
+            next_attempt_at=None,
+            last_error_code=None,
+            last_failed_at=None,
+        )
+        .returning(
+            listings_table.c.id,
+            listings_table.c.status,
+            listings_table.c.published_at,
+        )
+    )
+
+
+def build_defer_auto_approved_listing_query(
+    *,
+    listing_id: UUID,
+    expected_retry_generation: int,
+    defer_ms: int,
+) -> Update:
+    """Build the guarded UPDATE deferring next_attempt_at for an eligible auto_approved listing."""
+    return _build_defer_listing_query(
+        listing_id=listing_id,
+        expected_retry_generation=expected_retry_generation,
+        defer_ms=defer_ms,
+        eligibility_predicates=_eligible_auto_approved_predicates(),
     )
 
 
@@ -329,9 +443,59 @@ class PostgresAutomatedModerationTransaction:
             decided_at=row["automated_decided_at"],
         )
 
+    def claim_auto_approved_listing_by_id(
+        self,
+        *,
+        listing_id: UUID,
+        expected_retry_generation: int | None = None,
+    ) -> ClaimedAutoApprovedListing | None:
+        stmt = build_claim_auto_approved_listing_by_id_query(
+            listing_id=listing_id,
+            expected_retry_generation=expected_retry_generation,
+        )
+        row = self._conn.execute(stmt).mappings().one_or_none()
+        if row is None:
+            return None
+        return ClaimedAutoApprovedListing(
+            listing_id=row["id"],
+            retry_generation=row["retry_generation"],
+        )
+
+    def claim_next_auto_approved_listing(self) -> ClaimedAutoApprovedListing | None:
+        row = (
+            self._conn.execute(build_claim_next_auto_approved_listing_query())
+            .mappings()
+            .one_or_none()
+        )
+        if row is None:
+            return None
+        return ClaimedAutoApprovedListing(
+            listing_id=row["id"],
+            retry_generation=row["retry_generation"],
+        )
+
+    def persist_publication(
+        self,
+        *,
+        listing_id: UUID,
+        expected_retry_generation: int,
+    ) -> PersistedPublication | None:
+        stmt = build_persist_publication_query(
+            listing_id=listing_id,
+            expected_retry_generation=expected_retry_generation,
+        )
+        row = self._conn.execute(stmt).mappings().one_or_none()
+        if row is None:
+            return None
+        return PersistedPublication(
+            listing_id=row["id"],
+            status=ListingStatus(row["status"]),
+            published_at=row["published_at"],
+        )
+
 
 class PostgresAutomatedModerationUnitOfWork:
-    """Opens READ COMMITTED moderation transactions and separate guarded defer transactions."""
+    """Opens READ COMMITTED worker transactions and separate guarded defer transactions."""
 
     def __init__(self, engine: Engine) -> None:
         self._engine = engine
@@ -346,6 +510,15 @@ class PostgresAutomatedModerationUnitOfWork:
         except Exception as exc:
             _raise_classified_database_error(exc, operation="automated moderation")
 
+    def _execute_defer(self, stmt: Update, *, operation: str) -> bool:
+        try:
+            with self._engine.connect() as conn, conn.begin():
+                return conn.execute(stmt).scalar_one_or_none() is not None
+        except ApplicationError:
+            raise
+        except Exception as exc:
+            _raise_classified_database_error(exc, operation=operation)
+
     def defer_pending_listing(
         self,
         *,
@@ -358,10 +531,18 @@ class PostgresAutomatedModerationUnitOfWork:
             expected_retry_generation=expected_retry_generation,
             defer_ms=defer_ms,
         )
-        try:
-            with self._engine.connect() as conn, conn.begin():
-                return conn.execute(stmt).scalar_one_or_none() is not None
-        except ApplicationError:
-            raise
-        except Exception as exc:
-            _raise_classified_database_error(exc, operation="pending listing deferral")
+        return self._execute_defer(stmt, operation="pending listing deferral")
+
+    def defer_auto_approved_listing(
+        self,
+        *,
+        listing_id: UUID,
+        expected_retry_generation: int,
+        defer_ms: int,
+    ) -> bool:
+        stmt = build_defer_auto_approved_listing_query(
+            listing_id=listing_id,
+            expected_retry_generation=expected_retry_generation,
+            defer_ms=defer_ms,
+        )
+        return self._execute_defer(stmt, operation="auto_approved listing deferral")

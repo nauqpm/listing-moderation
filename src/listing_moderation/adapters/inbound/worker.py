@@ -18,6 +18,7 @@ from listing_moderation.application.errors import DatabaseInternalError, Databas
 from listing_moderation.application.moderation import (
     AutomatedModerationService,
     ModerationPassStatus,
+    PublicationPassStatus,
 )
 from listing_moderation.config import Settings, load_settings
 
@@ -115,6 +116,23 @@ class ModerationWorkerPool:
         logger.info("Worker slot %d started", slot_id)
         while not self._stop_event.is_set():
             try:
+                recovery = self._service.recover_next_auto_approved()
+                if recovery.status is PublicationPassStatus.PUBLISHED:
+                    logger.info(
+                        "Worker slot %d recovered publication listing_id=%s",
+                        slot_id,
+                        recovery.listing_id,
+                    )
+                elif recovery.status is PublicationPassStatus.DEFERRED_FAILURE:
+                    logger.warning(
+                        "Worker slot %d deferred auto_approved listing_id=%s "
+                        "after publication failure (%sms)",
+                        slot_id,
+                        recovery.listing_id,
+                        recovery.defer_ms,
+                    )
+                if self._stop_event.is_set():
+                    break
                 result = self._service.process_next_pending()
             except (DatabaseUnavailableError, DatabaseInternalError) as exc:
                 consecutive_errors += 1
@@ -148,9 +166,7 @@ class ModerationWorkerPool:
                 continue
 
             consecutive_errors = 0
-            if result.status is ModerationPassStatus.IDLE:
-                self._stop_event.wait(self._poll_interval_seconds)
-            elif result.status is ModerationPassStatus.PROCESSED:
+            if result.status is ModerationPassStatus.PROCESSED:
                 logger.info(
                     "Worker slot %d moderated listing_id=%s status=%s outcome=%s",
                     slot_id,
@@ -172,6 +188,12 @@ class ModerationWorkerPool:
                     result.listing_id,
                     result.defer_ms,
                 )
+
+            if (
+                recovery.status is PublicationPassStatus.IDLE
+                and result.status is ModerationPassStatus.IDLE
+            ):
+                self._stop_event.wait(self._poll_interval_seconds)
         logger.info("Worker slot %d stopped", slot_id)
 
 

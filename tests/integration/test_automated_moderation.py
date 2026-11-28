@@ -122,7 +122,7 @@ def test_all_moderation_outcomes_persist_atomically_and_project_via_http(
         title="Brand new replica phone",
         created_at=now - timedelta(seconds=70),
     )
-    # 2. R4 trusted seller (s-1001, trust=92, price bypassed) -> auto_approved (not published)
+    # 2. R4 trusted seller (s-1001, trust=92, price bypassed) -> auto_approved -> published
     id_r4 = _seed_pending(
         clean_db_engine,
         seller_id="s-1001",
@@ -130,7 +130,7 @@ def test_all_moderation_outcomes_persist_atomically_and_project_via_http(
         price_vnd=50_000_000,
         created_at=now - timedelta(seconds=60),
     )
-    # 3. R3 duplicate of R4 auto_approved listing (normalized text match) -> auto_rejected
+    # 3. R3 duplicate of R4 published listing (normalized text match) -> auto_rejected
     id_r3 = _seed_pending(
         clean_db_engine,
         seller_id="s-1001",
@@ -199,11 +199,11 @@ def test_all_moderation_outcomes_persist_atomically_and_project_via_http(
     assert rec_r1.published_at is None
 
     rec_r4 = _load(clean_db_engine, id_r4)
-    assert rec_r4.status is ListingStatus.AUTO_APPROVED
+    assert rec_r4.status is ListingStatus.PUBLISHED
     assert rec_r4.automated_outcome is AutomatedOutcome.APPROVED
     assert rec_r4.automated_reasons is not None
     assert [r["rule_id"] for r in rec_r4.automated_reasons] == ["R4"]
-    assert rec_r4.published_at is None
+    assert rec_r4.published_at is not None
 
     rec_r3 = _load(clean_db_engine, id_r3)
     assert rec_r3.status is ListingStatus.AUTO_REJECTED
@@ -211,7 +211,7 @@ def test_all_moderation_outcomes_persist_atomically_and_project_via_http(
     assert rec_r3.automated_reasons is not None
     assert [r["rule_id"] for r in rec_r3.automated_reasons] == ["R3"]
     assert rec_r3.automated_reasons[0]["detail"]["duplicate_listing_id"] == str(id_r4)
-    assert rec_r3.automated_reasons[0]["detail"]["duplicate_status"] == "auto_approved"
+    assert rec_r3.automated_reasons[0]["detail"]["duplicate_status"] == "published"
 
     rec_r2 = _load(clean_db_engine, id_r2)
     assert rec_r2.status is ListingStatus.NEEDS_HUMAN
@@ -226,7 +226,7 @@ def test_all_moderation_outcomes_persist_atomically_and_project_via_http(
     assert [r["rule_id"] for r in rec_r2_r5.automated_reasons or []] == ["R2", "R5"]
 
     rec_default = _load(clean_db_engine, id_default)
-    assert rec_default.status is ListingStatus.AUTO_APPROVED
+    assert rec_default.status is ListingStatus.PUBLISHED
     assert rec_default.automated_outcome is AutomatedOutcome.APPROVED
     assert rec_default.automated_reasons == [
         {
@@ -234,20 +234,20 @@ def test_all_moderation_outcomes_persist_atomically_and_project_via_http(
             "message": "No applicable rejection or escalation rule was triggered.",
         }
     ]
-    assert rec_default.published_at is None
+    assert rec_default.published_at is not None
     assert rec_default.failure_count == 0
     assert rec_default.next_attempt_at is None
     assert rec_default.last_error_code is None
     assert rec_default.last_failed_at is None
     assert rec_default.retry_generation == 3
 
-    # Verify public HTTP GET projection reflects committed automated results cleanly.
+    # Verify public HTTP GET projection reflects committed automated results after publication.
     app = create_app(settings=settings)
     with TestClient(app) as client:
         resp = client.get(f"/v1/listings/{id_default}")
         assert resp.status_code == 200
         body = resp.json()
-        assert body["status"] == "auto_approved"
+        assert body["status"] == "published"
         assert body["decided_at"] is not None
         assert body["decision"]["outcome"] == "approved"
         assert body["decision"]["reasons"] == [
@@ -312,21 +312,14 @@ def test_r3_active_duplicate_scope_matches_only_auto_approved_and_published(
         expired_at=now - timedelta(hours=1),
     )
 
-    # First pending listing approves because none of the above are active.
+    # First pending listing approves and immediately publishes because none of the above are active.
     first_id = _seed_pending(clean_db_engine, **common, created_at=now - timedelta(seconds=20))
     service = AutomatedModerationService(PostgresAutomatedModerationUnitOfWork(clean_db_engine))
     first_res = service.process_next_pending()
     assert first_res.listing_id == first_id
-    assert first_res.listing_status is ListingStatus.AUTO_APPROVED
+    assert first_res.listing_status is ListingStatus.PUBLISHED
 
-    # Mark it published; a second identical pending listing must be rejected by R3 citing published.
-    with clean_db_engine.begin() as conn:
-        conn.execute(
-            update(listings_table)
-            .where(listings_table.c.id == first_id)
-            .values(status=ListingStatus.PUBLISHED.value, published_at=now)
-        )
-
+    # A second identical pending listing must be rejected by R3 citing the published listing.
     second_id = _seed_pending(clean_db_engine, **common, created_at=now - timedelta(seconds=10))
     second_res = service.process_next_pending()
     assert second_res.listing_id == second_id
@@ -336,6 +329,32 @@ def test_r3_active_duplicate_scope_matches_only_auto_approved_and_published(
     assert second_rec.automated_reasons[0]["rule_id"] == "R3"
     assert second_rec.automated_reasons[0]["detail"]["duplicate_listing_id"] == str(first_id)
     assert second_rec.automated_reasons[0]["detail"]["duplicate_status"] == "published"
+
+    # An uncommitted-publication auto_approved row must also block duplicates under R3.
+    other_common = {
+        "seller_id": "s-1002",
+        "category_id": "c-phones",
+        "title": "Google Pixel 9",
+        "description": "Unpublished active row",
+        "price_vnd": 6_000_000,
+    }
+    active_unpub_id = _seed_pending(
+        clean_db_engine,
+        **other_common,
+        status=ListingStatus.AUTO_APPROVED,
+        automated_outcome=AutomatedOutcome.APPROVED,
+        automated_reasons=[{"rule_id": "DEFAULT", "message": "approved"}],
+        automated_decided_at=now - timedelta(seconds=30),
+    )
+    third_id = _seed_pending(clean_db_engine, **other_common, created_at=now - timedelta(seconds=5))
+    third_res = service.process_next_pending()
+    assert third_res.listing_id == third_id
+    assert third_res.listing_status is ListingStatus.AUTO_REJECTED
+    third_rec = _load(clean_db_engine, third_id)
+    assert third_rec.automated_reasons is not None
+    assert third_rec.automated_reasons[0]["rule_id"] == "R3"
+    assert third_rec.automated_reasons[0]["detail"]["duplicate_listing_id"] == str(active_unpub_id)
+    assert third_rec.automated_reasons[0]["detail"]["duplicate_status"] == "auto_approved"
 
 
 # ---------------------------------------------------------------------------
@@ -413,8 +432,8 @@ def test_different_sellers_can_be_processed_independently_under_seller_lock(
 
         assert all(r.status is ModerationPassStatus.PROCESSED for r in results)
         assert {r.listing_id for r in results} == {id_a, id_b}
-        assert _load(clean_db_engine, id_a).status is ListingStatus.AUTO_APPROVED
-        assert _load(clean_db_engine, id_b).status is ListingStatus.AUTO_APPROVED
+        assert _load(clean_db_engine, id_a).status is ListingStatus.PUBLISHED
+        assert _load(clean_db_engine, id_b).status is ListingStatus.PUBLISHED
     finally:
         worker_engine.dispose()
 
@@ -543,7 +562,7 @@ def test_concurrent_identical_listings_produce_at_most_one_active_approval(
 
         winner = next(r for r in first_wave if r.status is ModerationPassStatus.PROCESSED)
         loser = next(r for r in first_wave if r.status is ModerationPassStatus.DEFERRED_CONTENTION)
-        assert winner.listing_status is ListingStatus.AUTO_APPROVED
+        assert winner.listing_status is ListingStatus.PUBLISHED
         assert loser.listing_id is not None
 
         # Loser was rolled back cleanly with zero failure-budget charge and deferred.
@@ -566,10 +585,10 @@ def test_concurrent_identical_listings_produce_at_most_one_active_approval(
         rec_1 = _load(clean_db_engine, id_1)
         rec_2 = _load(clean_db_engine, id_2)
         final_statuses = sorted([rec_1.status.value, rec_2.status.value])
-        assert final_statuses == ["auto_approved", "auto_rejected"]
+        assert final_statuses == ["auto_rejected", "published"]
 
         rejected_rec = rec_1 if rec_1.status is ListingStatus.AUTO_REJECTED else rec_2
-        approved_rec = rec_1 if rec_1.status is ListingStatus.AUTO_APPROVED else rec_2
+        approved_rec = rec_1 if rec_1.status is ListingStatus.PUBLISHED else rec_2
         assert rejected_rec.automated_reasons is not None
         assert rejected_rec.automated_reasons[0]["rule_id"] == "R3"
         assert rejected_rec.automated_reasons[0]["detail"]["duplicate_listing_id"] == str(
@@ -1039,7 +1058,7 @@ def test_worker_pool_polls_processes_batch_and_shuts_down_cleanly(
             pair_statuses = sorted(
                 [snapshots[ids[0]]["status"], snapshots[ids[1]]["status"]]
             )
-            assert pair_statuses == ["auto_approved", "auto_rejected"]
+            assert pair_statuses == ["auto_rejected", "published"]
             assert snapshots[ids[2]]["status"] == "auto_rejected"
             assert snapshots[ids[3]]["status"] == "needs_human"
     finally:
@@ -1073,10 +1092,12 @@ def test_worker_cli_handles_sigterm_gracefully(
     try:
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline:
-            if _load(clean_db_engine, listing_id).status is ListingStatus.AUTO_APPROVED:
+            if _load(clean_db_engine, listing_id).status is ListingStatus.PUBLISHED:
                 break
             time.sleep(0.05)
-        assert _load(clean_db_engine, listing_id).status is ListingStatus.AUTO_APPROVED
+        rec = _load(clean_db_engine, listing_id)
+        assert rec.status is ListingStatus.PUBLISHED
+        assert rec.published_at is not None
 
         # Verify worker DB session timeouts via active or clean process termination.
         proc.send_signal(signal.SIGTERM)

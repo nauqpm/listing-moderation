@@ -138,8 +138,25 @@ class PersistedAutomatedDecision:
     decided_at: datetime
 
 
+@dataclass(frozen=True, slots=True)
+class ClaimedAutoApprovedListing:
+    """Minimal listing work-item snapshot claimed for automated publication."""
+
+    listing_id: UUID
+    retry_generation: int
+
+
+@dataclass(frozen=True, slots=True)
+class PersistedPublication:
+    """Committed automated publication transition returned by a guarded UPDATE."""
+
+    listing_id: UUID
+    status: ListingStatus
+    published_at: datetime
+
+
 class AutomatedModerationTransaction(Protocol):
-    """Database operations executed within a single READ COMMITTED moderation transaction."""
+    """Database operations executed within a single READ COMMITTED worker transaction."""
 
     def claim_next_pending_listing(self) -> ClaimedPendingListing | None:
         """Claim the oldest eligible pending listing using FOR UPDATE SKIP LOCKED."""
@@ -172,9 +189,28 @@ class AutomatedModerationTransaction(Protocol):
     ) -> PersistedAutomatedDecision | None:
         """Atomically persist the automated moderation result if guards still hold."""
 
+    def claim_auto_approved_listing_by_id(
+        self,
+        *,
+        listing_id: UUID,
+        expected_retry_generation: int | None = None,
+    ) -> ClaimedAutoApprovedListing | None:
+        """Lock a specific eligible auto_approved listing row using FOR UPDATE SKIP LOCKED."""
+
+    def claim_next_auto_approved_listing(self) -> ClaimedAutoApprovedListing | None:
+        """Claim the oldest eligible auto_approved listing using FOR UPDATE SKIP LOCKED."""
+
+    def persist_publication(
+        self,
+        *,
+        listing_id: UUID,
+        expected_retry_generation: int,
+    ) -> PersistedPublication | None:
+        """Atomically transition an eligible auto_approved listing to published."""
+
 
 class AutomatedModerationUnitOfWork(Protocol):
-    """Transaction boundary factory for automated moderation and post-rollback deferral."""
+    """Transaction boundary factory for automated moderation, publication, and deferral."""
 
     def transaction(self) -> AbstractContextManager[AutomatedModerationTransaction]:
         """Open a READ COMMITTED transaction, committing on clean exit and rolling back on error."""
@@ -186,4 +222,13 @@ class AutomatedModerationUnitOfWork(Protocol):
         expected_retry_generation: int,
         defer_ms: int,
     ) -> bool:
-        """Defer next_attempt_at in a separate guarded transaction without charging failures."""
+        """Defer next_attempt_at for a pending listing in a separate guarded transaction."""
+
+    def defer_auto_approved_listing(
+        self,
+        *,
+        listing_id: UUID,
+        expected_retry_generation: int,
+        defer_ms: int,
+    ) -> bool:
+        """Defer next_attempt_at for an auto_approved listing in a separate guarded transaction."""
